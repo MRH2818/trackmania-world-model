@@ -1,0 +1,33 @@
+# Default data collection config for Trackmania Nations Forever (TMNF) -> DIAMOND
+track_name: "A01-Race"
+output_dir: "data/raw_hdf5"
+
+# Capture geometry (matches DIAMOND csgo full_res = 150x280, low_res = 30x56)
+frame_height: 150
+frame_width: 280
+
+# TMNF physics runs at 100 Hz (10 ms/tick).
+# 6 ticks per step = 60 ms = 16.67 Hz (closely matches DIAMOND CS:GO's 16 Hz).
+step_period_ms: 60
+
+# Fixed 1000-step episodes (~60s) for 100% drop-in compatibility with DIAMOND's CSGOHdf5Dataset
+episode_length: 1000
+num_episodes: 100
+
+# TMInterface connection (use distinct server names / ports for parallel workers)
+tmi_backend: "tmi2"         # "tmi2" (socket, Linesight Python_Link.as) or "tmi1" (mmap, tminterface 1.4.3)
+tmi_port: 8477
+tmi_server_name: "TMInterface0"
+game_speed: 2.0             # Increase to 4.0-8.0 on fast CPUs/GPUs if frame capture keeps up
+window_title: "TrackMania"
+
+# Diverse policy mix to avoid leaderboard-only distribution collapse
+policy_mix:
+  sticky_explorer: 0.35     # Smooth random driving + drifting + crashes + off-track recovery
+  noisy_replay: 0.45        # Expert .txt replay with random mid-run steering/braking perturbations
+  crash_and_reverse: 0.20   # Deliberate braking, reversing, slow turns, and wall impacts
+
+# Optional directory of TMInterface .txt input replays for noisy_replay policy
+replay_inputs_dir: "data/replays_txt"
+replay_perturb_prob: 0.35
+replay_noise_scale: 0.25

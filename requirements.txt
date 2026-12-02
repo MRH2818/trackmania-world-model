@@ -1,0 +1,17 @@
+numpy>=1.24.0
+h5py>=3.10.0
+Pillow>=10.0.0
+PyYAML>=6.0
+tqdm>=4.66.0
+
+# Optional: required on the collector machine with Trackmania Nations Forever
+# mss>=9.0.1
+# opencv-python>=4.9.0
+# tminterface>=1.4.3
+
+# Optional: required when exporting DIAMOND low_res .pt files
+# torch>=2.1.0
+# torchvision>=0.16.0
+
+# Optional: required to launch 4x H100 cloud training on Modal
+# modal>=0.73.0
