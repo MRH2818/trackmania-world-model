@@ -58,7 +58,7 @@ modal volume get trackmania-diamond-vol /runs/a01_proto/checkpoints/agent.pt .\a
 ```text
 ├── configs/
 │   ├── collect_default.yaml         # TMNF collector settings & policy mix
-│   ├── diamond_trackmania.yaml      # DIAMOND env config (num_actions: 4, 150x280)
+│   ├── diamond_trackmania.yaml      # DIAMOND env config (num_actions: 6, 150x280)
 │   ├── agent_trackmania_proto.yaml  # ~160M-param 1-track prototype UNet
 │   └── agent_trackmania_full.yaml   # 381M-param CS:GO-scale UNet
 ├── modal_app/
@@ -68,13 +68,16 @@ modal volume get trackmania-diamond-vol /runs/a01_proto/checkpoints/agent.pt .\a
 │   ├── train_on_modal.ps1           # One-command Windows Modal launcher
 │   └── train_on_modal.sh            # One-command Linux/macOS Modal launcher
 ├── src/
-│   ├── actions.py                   # 4-bit multi-hot action space + 12 presets
+│   ├── actions.py                   # 6-dim physics-conditioned action space + 12 presets
 │   ├── policies.py                  # NoisyReplay, StickyExplorer, CrashAndReverse, RL hook
+│   ├── telemetry.py                 # TMInterface physics/state telemetry helpers
 │   ├── tmi_collector.py             # TMNF + TMInterface RGB+action HDF5 collector
 │   ├── build_diamond_dataset.py     # Converts raw HDF5 -> DIAMOND full_res + low_res
 │   ├── verify_dataset.py            # Sanity checks shapes, action balance, contact sheet
 │   └── diamond_patch/
-│       └── trackmania_keymap.py     # WASD / Arrow keymap for DIAMOND interactive play
+│       └── trackmania_keymap.py     # WASD / Arrow + live physics keymap for DIAMOND play
+├── tmi_plugins/
+│   └── Physics_Mod.as               # TMInterface AngelScript plugin for gravity/speed scaling
 └── tests/
     └── test_pipeline.py             # End-to-end synthetic pipeline verification
 ```
@@ -99,6 +102,10 @@ python -m src.verify_dataset --dataset-dir data/mock_diamond --contact-sheet dat
 ```
 
 ### 3. Collect Real TMNF Data
+
+> **Why data collection runs on Windows (or a real Linux VM) instead of Modal:**  
+> Modal containers run on **gVisor (`4.19.0-gvisor`)**, which does not support 32-bit x86 `set_thread_area` (`ENOSYS`), `modify_ldt` (`EPERM`), or ia32 `int 0x80` syscalls. Because `TmForever.exe` and `TMInterface` are 32-bit Windows binaries, Wine (both WoW64 and `qemu-i386` + `wine32`) cannot execute them inside Modal containers. Collect gameplay natively on Windows (fastest, \$0 cloud cost) or on a VM with a real Linux/Windows kernel, then upload to Modal for dataset building and 4× H100 training (which is pure 64-bit PyTorch).
+
 1. Install **Trackmania Nations Forever** (free on Steam or standalone) and **TMInterface 2.1.4** with Linesight's `Python_Link.as` plugin ([Linesight docs](https://linesight-rl.github.io/linesight/build/html/)).
 2. Copy [`tmi_plugins/Physics_Mod.as`](tmi_plugins/Physics_Mod.as) into `%USERPROFILE%\Documents\TMInterface\Plugins\`.
 3. Open 4–8 TMNF instances on your target track (e.g., `A01-Race`) listening on ports `8477`, `8478`, `8479`, …
