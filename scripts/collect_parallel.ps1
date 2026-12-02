@@ -3,12 +3,12 @@
     Spawns N parallel TMNF + TMInterface collector workers with disjoint episode ranges and ports.
 
 .EXAMPLE
-    # Collect ~20 hours (1,200 episodes x 1000 steps @ 16.67 Hz) across 4 TMNF instances:
-    .\scripts\collect_parallel.ps1 -Workers 4 -TotalEpisodes 1200
+    # Collect ~30 hours (1,800 episodes x 1000 steps @ 16.67 Hz) across 4 TMNF instances:
+    .\scripts\collect_parallel.ps1 -Workers 4 -TotalEpisodes 1800
 #>
 param(
     [int]$Workers = 4,
-    [int]$TotalEpisodes = 1200,
+    [int]$TotalEpisodes = 1800,
     [int]$BasePort = 8477,
     [string]$Config = "configs\collect_default.yaml",
     [string]$OutputDir = "data\raw_hdf5"

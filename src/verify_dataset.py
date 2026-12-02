@@ -12,8 +12,9 @@ import h5py
 import numpy as np
 import torch
 
-from .actions import ACTION_NAMES, NUM_ACTIONS, TrackmaniaAction
+from .actions import CONTROL_NAMES, NUM_ACTIONS, NUM_CONTROLS, TrackmaniaAction
 from .build_diamond_dataset import diamond_episode_path
+from .telemetry import NUM_STATE_FEATURES, STATE_INDEX
 
 
 def verify_diamond_dataset(
@@ -29,9 +30,16 @@ def verify_diamond_dataset(
         raise FileNotFoundError(f"No full_res HDF5 files found in {full_res_dir}")
 
     policy_counts: Counter = Counter()
-    action_totals = np.zeros(NUM_ACTIONS, dtype=np.int64)
+    control_totals = np.zeros(NUM_CONTROLS, dtype=np.int64)
+    gravity_vals: List[float] = []
+    speed_vals: List[float] = []
+    nominal_frames = 0
     combo_counts: Counter = Counter()
     total_frames = 0
+    telemetry_episodes = 0
+    telemetry_speeds: List[float] = []
+    telemetry_airborne = 0
+    telemetry_lat_contact = 0
     sample_frames: List[tuple[np.ndarray, str]] = []
 
     for h5_path in hdf5_files:
@@ -40,6 +48,9 @@ def verify_diamond_dataset(
             if n <= 0:
                 raise ValueError(f"{h5_path} has invalid num_steps={n}")
             policy_counts[str(f.attrs.get("policy_name", "unknown"))] += 1
+            has_telemetry = "frame_0_state" in f
+            if has_telemetry:
+                telemetry_episodes += 1
 
             # Spot-check first, middle, last frames for shape/dtype
             for idx in sorted({0, n // 2, n - 1}):
@@ -50,10 +61,26 @@ def verify_diamond_dataset(
             for i in range(n):
                 y = f[f"frame_{i}_y"][:]
                 if y.shape != (NUM_ACTIONS,):
-                    raise ValueError(f"Bad action {i} in {h5_path}: {y.shape}")
+                    raise ValueError(f"Bad action {i} in {h5_path}: expected ({NUM_ACTIONS},), got {y.shape}")
                 act = TrackmaniaAction.from_vector(y)
-                action_totals += (y > 0.5).astype(np.int64)
-                combo_counts[act.label()] += 1
+                control_totals += (y[:NUM_CONTROLS] > 0.5).astype(np.int64)
+                gravity_vals.append(act.gravity_scale)
+                speed_vals.append(act.speed_scale)
+                if abs(act.gravity_scale - 1.0) < 1e-3 and abs(act.speed_scale - 1.0) < 1e-3:
+                    nominal_frames += 1
+                combo_counts[act.control_label()] += 1
+
+                if has_telemetry:
+                    st = f[f"frame_{i}_state"][:]
+                    if st.shape != (NUM_STATE_FEATURES,) or not np.all(np.isfinite(st)):
+                        raise ValueError(
+                            f"Bad telemetry state {i} in {h5_path}: expected finite ({NUM_STATE_FEATURES},), got {st.shape}"
+                        )
+                    telemetry_speeds.append(float(st[STATE_INDEX["speed"]]))
+                    if st[STATE_INDEX["airborne"]] > 0.5:
+                        telemetry_airborne += 1
+                    if st[STATE_INDEX["has_lateral_contact"]] > 0.5:
+                        telemetry_lat_contact += 1
 
                 if len(sample_frames) < 16 and i % max(1, n // 4) == 0:
                     sample_frames.append((f[f"frame_{i}_x"][:], act.label()))
@@ -88,7 +115,22 @@ def verify_diamond_dataset(
                 raise FileNotFoundError(f"Broken original_file_id pointer: {ref_path}")
 
     hours = (total_frames * step_period_ms) / 3_600_000.0
-    action_rates = {name: float(cnt / max(1, total_frames)) for name, cnt in zip(ACTION_NAMES, action_totals)}
+    action_rates = {name: float(cnt / max(1, total_frames)) for name, cnt in zip(CONTROL_NAMES, control_totals)}
+    g_arr = np.asarray(gravity_vals, dtype=np.float32)
+    v_arr = np.asarray(speed_vals, dtype=np.float32)
+    physics_stats = {
+        "nominal_fraction": round(float(nominal_frames / max(1, total_frames)), 4),
+        "gravity_scale": {
+            "min": round(float(g_arr.min()), 2),
+            "mean": round(float(g_arr.mean()), 2),
+            "max": round(float(g_arr.max()), 2),
+        },
+        "speed_scale": {
+            "min": round(float(v_arr.min()), 2),
+            "mean": round(float(v_arr.mean()), 2),
+            "max": round(float(v_arr.max()), 2),
+        },
+    }
 
     warnings: List[str] = []
     if action_rates["brake"] < 0.05:
@@ -99,6 +141,21 @@ def verify_diamond_dataset(
     if contact_sheet_out is not None and sample_frames:
         _save_contact_sheet(sample_frames, contact_sheet_out)
 
+    telemetry_stats: Optional[Dict[str, object]] = None
+    if telemetry_speeds:
+        s_arr = np.asarray(telemetry_speeds, dtype=np.float32)
+        telemetry_stats = {
+            "episodes_with_telemetry": telemetry_episodes,
+            "num_features": NUM_STATE_FEATURES,
+            "speed_mps": {
+                "min": round(float(s_arr.min()), 2),
+                "mean": round(float(s_arr.mean()), 2),
+                "max": round(float(s_arr.max()), 2),
+            },
+            "airborne_fraction": round(float(telemetry_airborne / len(telemetry_speeds)), 4),
+            "lateral_contact_fraction": round(float(telemetry_lat_contact / len(telemetry_speeds)), 4),
+        }
+
     report = {
         "full_res_episodes": len(hdf5_files),
         "total_frames": total_frames,
@@ -106,6 +163,8 @@ def verify_diamond_dataset(
         "splits": split_stats,
         "policy_counts": dict(policy_counts),
         "action_rates": {k: round(v, 4) for k, v in action_rates.items()},
+        "physics_stats": physics_stats,
+        "telemetry_stats": telemetry_stats,
         "top_action_combos": combo_counts.most_common(6),
         "warnings": warnings,
     }

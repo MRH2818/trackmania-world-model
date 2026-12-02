@@ -1,8 +1,9 @@
 """TMNF + TMInterface RGB+action data collector for DIAMOND world models.
 
 Writes DIAMOND-compatible HDF5 episodes directly:
-  - frame_{i}_x : uint8 (H, W, 3) in BGR order (matches DIAMOND CSGOHdf5Dataset)
-  - frame_{i}_y : float32 (4,) multi-hot [gas, brake, left, right]
+  - frame_{i}_x     : uint8 (H, W, 3) in BGR order (matches DIAMOND CSGOHdf5Dataset)
+  - frame_{i}_y     : float32 (6,) [gas, brake, left, right, gravity_scale, speed_scale]
+  - frame_{i}_state : float32 (20,) optional ground-truth physics telemetry (ignored by DIAMOND)
 
 Backends:
   - tmi2 : TMInterface 2.1.4 socket protocol (Linesight Python_Link.as, Win & Linux)
@@ -27,7 +28,7 @@ import cv2
 import h5py
 import numpy as np
 
-from .actions import ACTION_NAMES, TrackmaniaAction
+from .actions import ACTION_NAMES, PhysicsProfile, TrackmaniaAction
 from .policies import (
     BasePolicy,
     CrashAndReversePolicy,
@@ -35,6 +36,7 @@ from .policies import (
     NoisyReplayPolicy,
     StickyExplorerPolicy,
 )
+from .telemetry import NUM_STATE_FEATURES, STATE_NAMES, TelemetryState, parse_sim_state_bytes
 
 
 class TMI2MessageType(IntEnum):
@@ -80,11 +82,14 @@ def write_episode_hdf5(
     frames_bgr: List[np.ndarray],
     actions: List[np.ndarray],
     metadata: Dict[str, Any],
+    states: Optional[List[np.ndarray]] = None,
     compression: Optional[str] = None,
 ) -> Path:
-    """Atomically write an episode in DIAMOND CSGOHdf5Dataset format."""
+    """Atomically write an episode in DIAMOND CSGOHdf5Dataset format (+ optional telemetry)."""
     if len(frames_bgr) != len(actions):
         raise ValueError(f"Frame/action length mismatch: {len(frames_bgr)} vs {len(actions)}")
+    if states is not None and len(states) != len(frames_bgr):
+        raise ValueError(f"Frame/state length mismatch: {len(frames_bgr)} vs {len(states)}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(".hdf5.tmp")
 
@@ -94,15 +99,64 @@ def write_episode_hdf5(
         f.attrs["color_order"] = "BGR"
         f.attrs["action_names"] = ",".join(ACTION_NAMES)
         f.attrs["num_steps"] = len(frames_bgr)
+        if states is not None:
+            f.attrs["state_names"] = ",".join(STATE_NAMES)
 
         for i, (frame, act) in enumerate(zip(frames_bgr, actions)):
             if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
                 raise ValueError(f"Expected uint8 (H, W, 3) BGR frame, got {frame.dtype} {frame.shape}")
             f.create_dataset(f"frame_{i}_x", data=frame, dtype=np.uint8, compression=compression)
             f.create_dataset(f"frame_{i}_y", data=np.asarray(act, dtype=np.float32), dtype=np.float32)
+            if states is not None:
+                st = np.asarray(states[i], dtype=np.float32)
+                if st.shape != (NUM_STATE_FEATURES,):
+                    raise ValueError(
+                        f"Expected telemetry state shape ({NUM_STATE_FEATURES},), got {st.shape}"
+                    )
+                f.create_dataset(f"frame_{i}_state", data=st, dtype=np.float32)
 
     tmp_path.replace(out_path)
     return out_path
+
+
+@dataclass
+class PhysicsVariationConfig:
+    enabled: bool = True
+    nominal_prob: float = 0.50
+    gravity_range: Tuple[float, float] = (0.4, 2.0)
+    speed_range: Tuple[float, float] = (0.6, 1.5)
+    mid_episode_change_prob: float = 0.25
+
+
+class PhysicsSampler:
+    """Samples per-episode (and optional mid-episode) physics profiles for conditioning."""
+
+    def __init__(self, cfg: PhysicsVariationConfig) -> None:
+        self.cfg = cfg
+
+    def sample_profile(self, rng: np.random.Generator, force_varied: bool = False) -> PhysicsProfile:
+        if not self.cfg.enabled:
+            return PhysicsProfile(1.0, 1.0)
+        if not force_varied and rng.random() < self.cfg.nominal_prob:
+            return PhysicsProfile(1.0, 1.0)
+        g = float(np.round(rng.uniform(self.cfg.gravity_range[0], self.cfg.gravity_range[1]), 2))
+        v = float(np.round(rng.uniform(self.cfg.speed_range[0], self.cfg.speed_range[1]), 2))
+        return PhysicsProfile(gravity_scale=g, speed_scale=v)
+
+    def sample_episode_schedule(
+        self, episode_length: int, rng: np.random.Generator
+    ) -> Tuple[PhysicsProfile, Optional[Tuple[int, PhysicsProfile]]]:
+        """Return (initial_profile, optional (switch_step, next_profile))."""
+        init_prof = self.sample_profile(rng)
+        if (
+            self.cfg.enabled
+            and episode_length > 20
+            and rng.random() < self.cfg.mid_episode_change_prob
+        ):
+            switch_step = int(rng.integers(episode_length // 5, (4 * episode_length) // 5))
+            next_prof = self.sample_profile(rng, force_varied=init_prof.is_nominal)
+            return init_prof, (switch_step, next_prof)
+        return init_prof, None
 
 
 @dataclass
@@ -113,16 +167,18 @@ class CollectorConfig:
     frame_width: int = 280
     step_period_ms: int = 60
     episode_length: int = 1000
-    num_episodes: int = 100
+    num_episodes: int = 450
     tmi_backend: str = "tmi2"
     tmi_port: int = 8477
     tmi_server_name: str = "TMInterface0"
-    game_speed: float = 2.0
+    game_speed: float = 3.0
     window_title: str = "TrackMania"
     replay_inputs_dir: Path = Path("data/replays_txt")
     replay_perturb_prob: float = 0.35
     replay_noise_scale: float = 0.08
     policy_mix: Dict[str, float] = None  # type: ignore[assignment]
+    physics_variation: Any = None
+    record_telemetry: bool = True
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
@@ -133,6 +189,15 @@ class CollectorConfig:
                 "noisy_replay": 0.45,
                 "crash_and_reverse": 0.20,
             }
+        if self.physics_variation is None:
+            self.physics_variation = PhysicsVariationConfig()
+        elif isinstance(self.physics_variation, dict):
+            pv = dict(self.physics_variation)
+            if "gravity_range" in pv:
+                pv["gravity_range"] = tuple(pv["gravity_range"])
+            if "speed_range" in pv:
+                pv["speed_range"] = tuple(pv["speed_range"])
+            self.physics_variation = PhysicsVariationConfig(**pv)
 
 
 def load_config(path: Optional[Path]) -> CollectorConfig:
@@ -171,27 +236,39 @@ class MockTMNFCollector:
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
 
-    def collect_episode(self, policy: BasePolicy) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    def collect_episode(
+        self,
+        policy: BasePolicy,
+        physics_init: PhysicsProfile = PhysicsProfile(),
+        physics_switch: Optional[Tuple[int, PhysicsProfile]] = None,
+    ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
         h, w = self.cfg.frame_height, self.cfg.frame_width
         frames: List[np.ndarray] = []
         actions: List[np.ndarray] = []
+        states: List[np.ndarray] = []
         car_x = 0.0
         speed = 0.0
         dist = 0.0
+        current_physics = physics_init
 
         for step in range(self.cfg.episode_length):
+            if physics_switch is not None and step == physics_switch[0]:
+                current_physics = physics_switch[1]
             time_ms = step * self.cfg.step_period_ms
-            act = policy.act(step, time_ms, self.rng)
+            act = policy.act(step, time_ms, self.rng).with_physics(current_physics)
 
-            # Simple toy kinematics so frames visibly respond to actions
-            accel = (1.5 if act.gas else 0.0) - (2.0 if act.brake else 0.0) - 0.05 * speed
-            speed = float(np.clip(speed + accel * 0.1, -3.0, 12.0))
+            # Toy kinematics that visibly respond to both driving controls and physics scalars
+            accel = (1.5 * current_physics.speed_scale if act.gas else 0.0) - (2.0 if act.brake else 0.0) - 0.05 * speed
+            max_spd = 12.0 * current_physics.speed_scale
+            speed = float(np.clip(speed + accel * 0.1, -3.0, max_spd))
             steer = (-1.0 if act.left else 0.0) + (1.0 if act.right else 0.0)
+            prev_x = car_x
             car_x = float(np.clip(car_x + steer * 0.04 * (0.3 + abs(speed) * 0.1), -1.0, 1.0))
             dist += speed * 0.25
 
             frame = np.zeros((h, w, 3), dtype=np.uint8)
-            horizon = h // 3
+            # Subtle horizon shift with gravity_scale to reflect vertical suspension/airtime feel
+            horizon = int(np.clip(h // 3 + (1.0 - current_physics.gravity_scale) * 6, h // 5, h // 2))
             # Sky (BGR)
             frame[:horizon, :, :] = (210, 150, 90)
             # Grass (BGR)
@@ -211,10 +288,36 @@ class MockTMNFCollector:
             cy = int(h * 0.82)
             frame[cy - ch // 2 : cy + ch // 2, cx - cw // 2 : cx + cw // 2] = (30, 40, 220)
 
+            lat_vel = (car_x - prev_x) / max(1e-3, self.cfg.step_period_ms / 1000.0)
+            hit_wall = 1.0 if abs(car_x) >= 0.999 else 0.0
+            st = TelemetryState(
+                pos_x=car_x * 10.0,
+                pos_y=max(0.0, (1.0 - current_physics.gravity_scale) * 1.5),
+                pos_z=dist,
+                vel_x=lat_vel * 10.0,
+                vel_y=0.0,
+                vel_z=speed,
+                speed=abs(speed),
+                yaw=steer * 0.25,
+                pitch=0.0,
+                roll=0.0,
+                ang_vel_x=0.0,
+                ang_vel_y=steer * 0.5,
+                ang_vel_z=0.0,
+                rpm=1000.0 + abs(speed) * 600.0,
+                gear=float(min(5, 1 + int(abs(speed) // 3.0))),
+                is_sliding=1.0 if (act.brake and abs(steer) > 0 and abs(speed) > 2.0) else 0.0,
+                has_lateral_contact=hit_wall,
+                wheel_ground_contacts=4.0,
+                airborne=0.0,
+                race_time_s=float(time_ms) / 1000.0,
+            )
+
             frames.append(frame)
             actions.append(act.to_vector())
+            states.append(st.to_vector())
 
-        return frames, actions
+        return frames, actions, states
 
 
 class TMI2SocketCollector:
@@ -276,14 +379,41 @@ class TMI2SocketCollector:
             )
         )
 
-    def collect_episode(self, policy: BasePolicy) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    def _execute_command(self, command: str) -> None:
         assert self.sock is not None
+        encoded = command.encode("utf-8")
+        self.sock.sendall(struct.pack("ii", int(TMI2MessageType.C_EXECUTE_COMMAND), len(encoded)) + encoded)
+
+    def _set_physics(self, physics: PhysicsProfile) -> None:
+        """Update tmi_plugins/Physics_Mod.as console variables inside TMInterface."""
+        self._execute_command(f"set wm_gravity_scale {physics.gravity_scale:.3f}")
+        self._execute_command(f"set wm_speed_scale {physics.speed_scale:.3f}")
+
+    def _get_simulation_state(self, race_time_ms: int) -> TelemetryState:
+        """Query TMInterface for the current SimStateData buffer and parse physics telemetry."""
+        assert self.sock is not None
+        self._send_cmd(TMI2MessageType.C_GET_SIMULATION_STATE)
+        state_len = struct.unpack("i", _recv_exact(self.sock, 4))[0]
+        raw_state = _recv_exact(self.sock, state_len) if state_len > 0 else b""
+        return parse_sim_state_bytes(raw_state, race_time_ms=race_time_ms)
+
+    def collect_episode(
+        self,
+        policy: BasePolicy,
+        physics_init: PhysicsProfile = PhysicsProfile(),
+        physics_switch: Optional[Tuple[int, PhysicsProfile]] = None,
+    ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
+        assert self.sock is not None
+        current_physics = physics_init
+        self._set_physics(current_physics)
         self._send_cmd(TMI2MessageType.C_GIVE_UP)
         frames: List[np.ndarray] = []
         actions: List[np.ndarray] = []
+        states: List[np.ndarray] = []
         w, h = self.cfg.frame_width, self.cfg.frame_height
         expected_bytes = w * h * 4
-        pending_action = TrackmaniaAction()
+        pending_action = TrackmaniaAction().with_physics(current_physics)
+        pending_state = TelemetryState()
         step_idx = 0
 
         while len(frames) < self.cfg.episode_length:
@@ -292,7 +422,12 @@ class TMI2SocketCollector:
             if msg_type == TMI2MessageType.SC_RUN_STEP_SYNC:
                 time_ms = struct.unpack("i", _recv_exact(self.sock, 4))[0]
                 if time_ms >= 0:
-                    pending_action = policy.act(step_idx, time_ms, self.rng)
+                    if physics_switch is not None and step_idx == physics_switch[0]:
+                        current_physics = physics_switch[1]
+                        self._set_physics(current_physics)
+                    if self.cfg.record_telemetry:
+                        pending_state = self._get_simulation_state(time_ms)
+                    pending_action = policy.act(step_idx, time_ms, self.rng).with_physics(current_physics)
                     self._set_inputs(pending_action)
                     step_idx += 1
                 self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
@@ -304,6 +439,8 @@ class TMI2SocketCollector:
                 if step_idx > 0:
                     frames.append(bgr)
                     actions.append(pending_action.to_vector())
+                    if self.cfg.record_telemetry:
+                        states.append(pending_state.to_vector())
                 self._send_cmd(TMI2MessageType.SC_REQUESTED_FRAME_SYNC)
 
             elif msg_type == TMI2MessageType.SC_CHECKPOINT_COUNT_CHANGED_SYNC:
@@ -322,7 +459,7 @@ class TMI2SocketCollector:
                 self._send_cmd(TMI2MessageType.C_GIVE_UP)
                 policy.reset(self.rng)
 
-        return frames, actions
+        return frames, actions, states
 
 
 def run_collection(
@@ -332,6 +469,7 @@ def run_collection(
     seed: int = 42,
 ) -> List[Path]:
     scheduler = build_policy_scheduler(cfg)
+    physics_sampler = PhysicsSampler(cfg.physics_variation)
     rng = np.random.default_rng(seed + worker_id * 10_000)
     worker_dir = cfg.output_dir / f"worker_{worker_id:02d}"
     worker_dir.mkdir(parents=True, exist_ok=True)
@@ -350,12 +488,18 @@ def run_collection(
         for i in range(cfg.num_episodes):
             ep_idx = start_episode + i
             policy = scheduler.sample_policy(rng)
-            frames, actions = collector.collect_episode(policy)
+            physics_init, physics_switch = physics_sampler.sample_episode_schedule(cfg.episode_length, rng)
+            frames, actions, states = collector.collect_episode(
+                policy,
+                physics_init=physics_init,
+                physics_switch=physics_switch,
+            )
             out_path = worker_dir / f"ep_{ep_idx:06d}.hdf5"
             write_episode_hdf5(
                 out_path=out_path,
                 frames_bgr=frames,
                 actions=actions,
+                states=states if cfg.record_telemetry else None,
                 metadata={
                     "track_name": cfg.track_name,
                     "policy_name": policy.name,
@@ -364,13 +508,18 @@ def run_collection(
                     "frame_height": cfg.frame_height,
                     "frame_width": cfg.frame_width,
                     "worker_id": worker_id,
+                    "gravity_scale_init": physics_init.gravity_scale,
+                    "speed_scale_init": physics_init.speed_scale,
+                    "mid_episode_physics_switch": physics_switch is not None,
                 },
             )
             saved.append(out_path)
             elapsed = time.time() - t0
             print(
                 f"[worker {worker_id}] saved {out_path.name} "
-                f"({len(frames)} steps, policy={policy.name}, {i + 1}/{cfg.num_episodes}, {elapsed:.1f}s)"
+                f"({len(frames)} steps, policy={policy.name}, "
+                f"g={physics_init.gravity_scale:.2f}, v={physics_init.speed_scale:.2f}, "
+                f"{i + 1}/{cfg.num_episodes}, {elapsed:.1f}s)"
             )
     finally:
         if hasattr(collector, "close"):
@@ -389,6 +538,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--worker-id", type=int, default=0, help="Worker index for parallel instances")
     p.add_argument("--start-episode", type=int, default=0, help="Starting episode index")
     p.add_argument("--tmi-port", type=int, default=None, help="Override TMInterface2 socket port")
+    p.add_argument("--no-telemetry", action="store_true", help="Disable per-step frame_{i}_state telemetry logging")
     p.add_argument("--seed", type=int, default=42, help="Random seed")
     return p.parse_args(argv)
 
@@ -406,6 +556,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         cfg.episode_length = args.episode_length
     if args.tmi_port is not None:
         cfg.tmi_port = args.tmi_port
+    if args.no_telemetry:
+        cfg.record_telemetry = False
 
     run_collection(cfg, worker_id=args.worker_id, start_episode=args.start_episode, seed=args.seed)
 

@@ -11,15 +11,28 @@ frame_width: 280
 step_period_ms: 60
 
 # Fixed 1000-step episodes (~60s) for 100% drop-in compatibility with DIAMOND's CSGOHdf5Dataset
+# 1,800 episodes = ~30 hours (~1.8M frames) — recommended for physics-conditioned single-track training
 episode_length: 1000
-num_episodes: 100
+num_episodes: 450           # Per worker (4 workers x 450 = 1,800 episodes = ~30h)
 
 # TMInterface connection (use distinct server names / ports for parallel workers)
 tmi_backend: "tmi2"         # "tmi2" (socket, Linesight Python_Link.as) or "tmi1" (mmap, tminterface 1.4.3)
 tmi_port: 8477
 tmi_server_name: "TMInterface0"
-game_speed: 2.0             # Increase to 4.0-8.0 on fast CPUs/GPUs if frame capture keeps up
+game_speed: 3.0             # Increase to 4.0-8.0 on fast CPUs/GPUs if frame capture keeps up
 window_title: "TrackMania"
+
+# Controllable-physics variation (requires tmi_plugins/Physics_Mod.as in TMInterface/Plugins)
+# Logged directly into frame_{i}_y as [gas, brake, left, right, gravity_scale, speed_scale]
+physics_variation:
+  enabled: true
+  nominal_prob: 0.50            # 50% pure native TMNF physics (1.0, 1.0)
+  gravity_range: [0.4, 2.0]     # 0.4 = moon gravity, 2.0 = heavy downforce
+  speed_range: [0.6, 1.5]       # 0.6 = high drag, 1.5 = turbo boost
+  mid_episode_change_prob: 0.25 # 25% of varied episodes change physics mid-run (teaches live slider changes)
+
+# Log 20-dim ground-truth physics telemetry as frame_{i}_state (ignored by DIAMOND; used for probes/SAEs)
+record_telemetry: true
 
 # Diverse policy mix to avoid leaderboard-only distribution collapse
 policy_mix:

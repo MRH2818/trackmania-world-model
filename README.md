@@ -6,11 +6,11 @@ End-to-end pipeline to collect diverse **Trackmania Nations Forever (TMNF)** gam
 
 ## 2-Command Quickstart (Windows + RTX 5070 → Modal 4× H100)
 
-Assuming TMNF + TMInterface 2.1.4 (`Python_Link.as`) are running on your Windows machine with your target track loaded:
+Assuming TMNF + TMInterface 2.1.4 (`Python_Link.as` + `tmi_plugins/Physics_Mod.as`) are running on your Windows machine with your target track loaded:
 
 ```powershell
-# 1. Collect ~20 hours of diverse gameplay across 4 parallel TMNF instances (~1.5–2.5h)
-.\scripts\collect_parallel.ps1 -Workers 4 -TotalEpisodes 1200
+# 1. Collect ~30 hours of diverse, physics-varied gameplay across 4 parallel TMNF instances (~2–3.5h)
+.\scripts\collect_parallel.ps1 -Workers 4 -TotalEpisodes 1800
 
 # 2. Upload to Modal, build low-res dataset on Modal CPU, and launch 4x H100 training (--detach)
 .\scripts\train_on_modal.ps1 -RunName a01_proto -Preset proto -Epochs 300 -RemoteBuild
@@ -28,23 +28,24 @@ modal volume get trackmania-diamond-vol /runs/a01_proto/checkpoints/agent.pt .\a
 
 ## Time, Storage & Modal Cost Estimates
 
-| Preset | Dataset Target | Collection Time (4× TMNF @ 4×) | Storage (Uncompressed HDF5) | Training Time (4× H100 Modal) | Est. Modal Cost* |
+| Preset | Dataset Target | Collection Time (4× TMNF @ 3–4×) | Storage (Uncompressed HDF5) | Training Time (4× H100 Modal) | Est. Modal Cost* |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`proto`** (~160M params) | **20 h** (1,200 eps / 1.2M frames) | ~1.5–2.5 h | ~150 GB | **~5–8 hours** | **~\$88–\$141** |
+| **`proto`** (~160M params) | **30 h** (1,800 eps / 1.8M frames) | ~2–3.5 h | ~225 GB | **~6–10 hours** | **~\$105–\$175** |
 | **`full`** (381M CS:GO-scale) | **80 h** (5,000 eps / 5.0M frames) | ~5–8 h | ~600 GB | **~31–38 hours** *(auto-resumes)* | **~\$545–\$668** |
 
 *\*Based on Modal H100 billing (\$0.001097/sec/GPU ≈ \$15.80/hr for 4× H100) plus 16 CPU cores + 128 GiB RAM (~\$1.78/hr). Modal Starter includes \$30/mo free credits.*
 
 ---
 
-## Why TMNF + TMInterface?
+## Why TMNF + TMInterface + Controllable Physics?
 
-- **Highest data throughput:** TMNF (2008) is free, ~500 MB, and runs **4–8 parallel instances** at **2×–4× game speed** on a single Windows PC (CPU-bound, not GPU-bound).
+- **Highest data throughput:** TMNF (2008) is free, ~500 MB, and runs **4–8 parallel instances** at **3×–4× game speed** on a single Windows PC (CPU-bound, not GPU-bound).
 - **Exact DIAMOND `csgo` format:**
   - **Resolution:** `150×280` RGB (`full_res`, stored BGR in HDF5) and `30×56` RGB (`low_res`, exact 5× upsampler factor).
   - **Frame rate:** `16.67 Hz` (`60 ms` = 6 TMNF physics ticks, closely matching DIAMOND CS:GO's 16 Hz).
   - **Episode length:** `1000` steps (~60 s) — drop-in compatible with DIAMOND's `CSGOHdf5Dataset`.
-  - **Action space:** 4-dim multi-hot binary vector `[gas, brake, left, right]` (`num_actions: 4`).
+  - **6-dim physics-conditioned action space (`num_actions: 6`):** `[gas, brake, left, right, gravity_scale, speed_scale]`.
+- **Controllable physics without blurriness:** `tmi_plugins/Physics_Mod.as` injects per-tick gravity (`0.4×–2.0×`) and speed/drag (`0.6×–1.5×`) inside TMNF while logging the exact `(gravity_scale, speed_scale)` into every frame's action vector (`50%` native `1.0/1.0` physics + `50%` varied + `25%` mid-episode switches). At play time, press **`[` / `]`** (gravity), **`-` / `=`** (speed), and **`0`** (reset) to change physics live inside the world model.
 - **Diverse state coverage (critical for playability):** Leaderboard replays alone cause playable world models to collapse as soon as a human steers off-line. `configs/collect_default.yaml` automatically mixes:
   - **45% `noisy_replay`** — replays expert TMInterface `.txt` scripts from `data/replays_txt/` and branches off into exploration at random timestamps.
   - **35% `sticky_explorer`** — smooth correlated driving holds (curves, drifts, off-track grass/dirt, wall hits).
@@ -99,9 +100,10 @@ python -m src.verify_dataset --dataset-dir data/mock_diamond --contact-sheet dat
 
 ### 3. Collect Real TMNF Data
 1. Install **Trackmania Nations Forever** (free on Steam or standalone) and **TMInterface 2.1.4** with Linesight's `Python_Link.as` plugin ([Linesight docs](https://linesight-rl.github.io/linesight/build/html/)).
-2. Open 4–8 TMNF instances on your target track (e.g., `A01-Race`) listening on ports `8477`, `8478`, `8479`, …
-3. *(Recommended)* Drop 1–20 expert TMInterface `.txt` input scripts for that track into `data/replays_txt/`.
-4. Run `.\scripts\collect_parallel.ps1 -Workers 4 -TotalEpisodes 1200`.
+2. Copy [`tmi_plugins/Physics_Mod.as`](tmi_plugins/Physics_Mod.as) into `%USERPROFILE%\Documents\TMInterface\Plugins\`.
+3. Open 4–8 TMNF instances on your target track (e.g., `A01-Race`) listening on ports `8477`, `8478`, `8479`, …
+4. *(Recommended)* Drop 1–20 expert TMInterface `.txt` input scripts for that track into `data/replays_txt/`.
+5. Run `.\scripts\collect_parallel.ps1 -Workers 4 -TotalEpisodes 1800`.
 
 ### 4. Train on Modal 4× H100
 - **Auto-resume:** Modal's max container timeout is 24 hours. `modal_app/train_diamond.py` commits checkpoints to `trackmania-diamond-vol` every 15 minutes and on exit; re-running the exact same command with the same `--run-name` automatically resumes from `checkpoints/state.pt`.

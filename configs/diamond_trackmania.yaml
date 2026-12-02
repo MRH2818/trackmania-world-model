@@ -1,9 +1,10 @@
 # Drop-in environment config for eloialonso/diamond (csgo branch)
 # Copy to: <diamond_repo>/config/env/trackmania.yaml
+# Action vector (6-dim): [gas, brake, left, right, gravity_scale, speed_scale]
 train:
   id: trackmania
   size: [150, 280]
-num_actions: 4
+num_actions: 6
 path_data_low_res: null   # Set to <dataset_dir>/low_res
 path_data_full_res: null  # Set to <dataset_dir>/full_res
 keymap: trackmania
