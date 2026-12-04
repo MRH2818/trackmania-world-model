@@ -23,3 +23,8 @@ ENV/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local datasets & downloaded TMNF/TMLoader installers
+data/
+tools/
+*.pt

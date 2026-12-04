@@ -332,11 +332,56 @@ class TMI2SocketCollector:
         self.rng = np.random.default_rng(seed)
         self.sock: Optional[socket.socket] = None
 
-    def connect(self, host: str = "127.0.0.1", timeout_s: int = 15) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout_s)
-        sock.connect((host, self.cfg.tmi_port))
+    def connect(
+        self,
+        host: str = "127.0.0.1",
+        timeout_s: int = 15,
+        wait_timeout_s: int = 15,
+        auto_load_map: bool = False,
+    ) -> None:
+        deadline = time.time() + max(1, wait_timeout_s)
+        sock: Optional[socket.socket] = None
+        last_err: Optional[Exception] = None
+        while time.time() < deadline:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(timeout_s)
+                s.connect((host, self.cfg.tmi_port))
+                sock = s
+                break
+            except OSError as exc:
+                last_err = exc
+                time.sleep(1.5)
+
+        if sock is None:
+            raise TimeoutError(
+                f"Could not connect to TMInterface on {host}:{self.cfg.tmi_port} "
+                f"within {wait_timeout_s}s: {last_err}"
+            )
+
         self.sock = sock
+
+        # Complete initial SC_ON_CONNECT_SYNC handshake if Python_Link.as sends it on accept
+        if auto_load_map:
+            self.sock.settimeout(5.0)
+            try:
+                first_msg = struct.unpack("i", _recv_exact(self.sock, 4))[0]
+                if first_msg == TMI2MessageType.SC_ON_CONNECT_SYNC:
+                    self._send_cmd(TMI2MessageType.SC_ON_CONNECT_SYNC)
+                elif first_msg == TMI2MessageType.SC_RUN_STEP_SYNC:
+                    _recv_exact(self.sock, 4)
+                    self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
+            except socket.timeout:
+                pass
+            self.sock.settimeout(timeout_s)
+
+            track_gbx = (
+                self.cfg.track_name
+                if self.cfg.track_name.lower().endswith(".gbx")
+                else f"{self.cfg.track_name}.Challenge.Gbx"
+            )
+            self._execute_command(f"map {track_gbx}")
+
         self._send_i32(TMI2MessageType.C_SET_ON_STEP_PERIOD, self.cfg.step_period_ms)
         self._send_f32(TMI2MessageType.C_SET_SPEED, self.cfg.game_speed)
         self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
@@ -344,6 +389,40 @@ class TMI2SocketCollector:
         self.sock.sendall(
             struct.pack("iii", TMI2MessageType.C_REQUEST_FRAME, self.cfg.frame_width, self.cfg.frame_height)
         )
+
+        if auto_load_map:
+            self._wait_for_map_ready(track_gbx, timeout_s=60.0)
+
+    def _wait_for_map_ready(self, track_gbx: str, timeout_s: float = 60.0) -> None:
+        """Pump TMInterface sync messages until the requested track is loaded and stepping."""
+        assert self.sock is not None
+        w, h = self.cfg.frame_width, self.cfg.frame_height
+        expected_bytes = w * h * 4
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                msg_type = struct.unpack("i", _recv_exact(self.sock, 4))[0]
+            except socket.timeout:
+                continue
+
+            if msg_type == TMI2MessageType.SC_ON_CONNECT_SYNC:
+                self._send_cmd(TMI2MessageType.SC_ON_CONNECT_SYNC)
+                self._execute_command(f"map {track_gbx}")
+            elif msg_type == TMI2MessageType.SC_RUN_STEP_SYNC:
+                _recv_exact(self.sock, 4)
+                self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
+                return
+            elif msg_type == TMI2MessageType.SC_REQUESTED_FRAME_SYNC:
+                _recv_exact(self.sock, expected_bytes)
+                self._send_cmd(TMI2MessageType.SC_REQUESTED_FRAME_SYNC)
+            elif msg_type == TMI2MessageType.SC_CHECKPOINT_COUNT_CHANGED_SYNC:
+                _recv_exact(self.sock, 8)
+                self._send_cmd(TMI2MessageType.SC_CHECKPOINT_COUNT_CHANGED_SYNC)
+            elif msg_type == TMI2MessageType.SC_LAP_COUNT_CHANGED_SYNC:
+                _recv_exact(self.sock, 4)
+                self._send_cmd(TMI2MessageType.SC_LAP_COUNT_CHANGED_SYNC)
+
+        raise TimeoutError(f"Connected to TMInterface, but track '{track_gbx}' did not start stepping.")
 
     def close(self) -> None:
         if self.sock is not None:
@@ -467,6 +546,8 @@ def run_collection(
     worker_id: int = 0,
     start_episode: int = 0,
     seed: int = 42,
+    auto_load_map: bool = False,
+    connect_timeout_s: int = 15,
 ) -> List[Path]:
     scheduler = build_policy_scheduler(cfg)
     physics_sampler = PhysicsSampler(cfg.physics_variation)
@@ -479,7 +560,7 @@ def run_collection(
         collector: Any = MockTMNFCollector(cfg, seed=seed + worker_id)
     elif cfg.tmi_backend == "tmi2":
         collector = TMI2SocketCollector(cfg, seed=seed + worker_id)
-        collector.connect()
+        collector.connect(wait_timeout_s=connect_timeout_s, auto_load_map=auto_load_map)
     else:
         raise ValueError(f"Unsupported tmi_backend '{cfg.tmi_backend}'. Use 'tmi2' or 'mock'.")
 
@@ -487,6 +568,10 @@ def run_collection(
     try:
         for i in range(cfg.num_episodes):
             ep_idx = start_episode + i
+            out_path = worker_dir / f"ep_{ep_idx:06d}.hdf5"
+            if out_path.exists():
+                saved.append(out_path)
+                continue
             policy = scheduler.sample_policy(rng)
             physics_init, physics_switch = physics_sampler.sample_episode_schedule(cfg.episode_length, rng)
             frames, actions, states = collector.collect_episode(
@@ -494,7 +579,6 @@ def run_collection(
                 physics_init=physics_init,
                 physics_switch=physics_switch,
             )
-            out_path = worker_dir / f"ep_{ep_idx:06d}.hdf5"
             write_episode_hdf5(
                 out_path=out_path,
                 frames_bgr=frames,
@@ -519,7 +603,8 @@ def run_collection(
                 f"[worker {worker_id}] saved {out_path.name} "
                 f"({len(frames)} steps, policy={policy.name}, "
                 f"g={physics_init.gravity_scale:.2f}, v={physics_init.speed_scale:.2f}, "
-                f"{i + 1}/{cfg.num_episodes}, {elapsed:.1f}s)"
+                f"{i + 1}/{cfg.num_episodes}, {elapsed:.1f}s)",
+                flush=True,
             )
     finally:
         if hasattr(collector, "close"):
@@ -532,12 +617,24 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Collect Trackmania RGB+action HDF5 episodes for DIAMOND.")
     p.add_argument("--config", type=Path, default=None, help="Path to YAML collector config")
     p.add_argument("--backend", choices=["tmi2", "mock"], default=None, help="Override tmi_backend")
+    p.add_argument("--track", type=str, default=None, help="Override track_name (e.g. A01-Race)")
     p.add_argument("--output-dir", type=Path, default=None, help="Override output_dir")
     p.add_argument("--num-episodes", type=int, default=None, help="Override num_episodes")
     p.add_argument("--episode-length", type=int, default=None, help="Override episode_length")
     p.add_argument("--worker-id", type=int, default=0, help="Worker index for parallel instances")
     p.add_argument("--start-episode", type=int, default=0, help="Starting episode index")
     p.add_argument("--tmi-port", type=int, default=None, help="Override TMInterface2 socket port")
+    p.add_argument(
+        "--auto-load-map",
+        action="store_true",
+        help="Send `map <track>.Challenge.Gbx` on connect and wait until simulation starts stepping",
+    )
+    p.add_argument(
+        "--connect-timeout",
+        type=int,
+        default=15,
+        help="Seconds to retry connecting to TMInterface socket while TMNF boots",
+    )
     p.add_argument("--no-telemetry", action="store_true", help="Disable per-step frame_{i}_state telemetry logging")
     p.add_argument("--seed", type=int, default=42, help="Random seed")
     return p.parse_args(argv)
@@ -548,6 +645,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     cfg = load_config(args.config)
     if args.backend is not None:
         cfg.tmi_backend = args.backend
+    if args.track is not None:
+        cfg.track_name = args.track
     if args.output_dir is not None:
         cfg.output_dir = args.output_dir
     if args.num_episodes is not None:
@@ -559,7 +658,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     if args.no_telemetry:
         cfg.record_telemetry = False
 
-    run_collection(cfg, worker_id=args.worker_id, start_episode=args.start_episode, seed=args.seed)
+    run_collection(
+        cfg,
+        worker_id=args.worker_id,
+        start_episode=args.start_episode,
+        seed=args.seed,
+        auto_load_map=args.auto_load_map,
+        connect_timeout_s=args.connect_timeout,
+    )
 
 
 if __name__ == "__main__":

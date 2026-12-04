@@ -6,13 +6,18 @@ End-to-end pipeline to collect diverse **Trackmania Nations Forever (TMNF)** gam
 
 ## 2-Command Quickstart (Windows + RTX 5070 → Modal 4× H100)
 
-Assuming TMNF + TMInterface 2.1.4 (`Python_Link.as` + `tmi_plugins/Physics_Mod.as`) are running on your Windows machine with your target track loaded:
-
 ```powershell
-# 1. Collect ~30 hours of diverse, physics-varied gameplay across 4 parallel TMNF instances (~2–3.5h)
-.\scripts\collect_parallel.ps1 -Workers 4 -TotalEpisodes 1800
+# 1. One-time Windows setup (~3 min): downloads TMNF + 2.11.26 patch, installs TMInterface plugins, opens TMLoader page
+.\scripts\setup_tmnf_windows.ps1
 
-# 2. Upload to Modal, build low-res dataset on Modal CPU, and launch 4x H100 training (--detach)
+# 2. Hands-free end-to-end run: spawns 4 TMNF windows, auto-loads A01-Race, collects 1,800 episodes (~2-3.5h),
+#    uploads to Modal, builds the DIAMOND dataset remotely, and launches 4x H100 training (--detach)
+.\scripts\run_all_local.ps1
+```
+
+Or run collection and Modal training separately:
+```powershell
+.\scripts\collect_parallel.ps1 -Workers 4 -TotalEpisodes 1800
 .\scripts\train_on_modal.ps1 -RunName a01_proto -Preset proto -Epochs 300 -RemoteBuild
 ```
 
@@ -64,6 +69,8 @@ modal volume get trackmania-diamond-vol /runs/a01_proto/checkpoints/agent.pt .\a
 ├── modal_app/
 │   └── train_diamond.py             # Modal 4x H100 DDP trainer + remote dataset builder
 ├── scripts/
+│   ├── setup_tmnf_windows.ps1       # 1-time TMNF + 2.11.26 patch + TMInterface plugins bootstrap
+│   ├── run_all_local.ps1            # 1-command hands-free TMNF launch -> collect -> Modal 4x H100 train
 │   ├── collect_parallel.ps1         # Spawns N parallel TMNF collector workers
 │   ├── train_on_modal.ps1           # One-command Windows Modal launcher
 │   └── train_on_modal.sh            # One-command Linux/macOS Modal launcher
