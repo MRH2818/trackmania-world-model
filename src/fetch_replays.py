@@ -8,12 +8,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import sys
 import types
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def _ensure_lzo_shim() -> None:
@@ -93,18 +94,33 @@ def extract_replay_gbx_to_tmi_txt(gbx_path: Path) -> Tuple[int, List[str]]:
 
 
 def fetch_tmx_replays(track_id: int, count: int, out_dir: Path, cache_dir: Path) -> int:
-    """Download top `count` replays for a TMNF-Exchange track ID and convert to TMInterface .txt."""
-    url = f"https://tmnf.exchange/api/replays?trackId={track_id}&count={count}&fields=ReplayId,ReplayTime,User.Name"
-    req = urllib.request.Request(url, headers={"User-Agent": "trackmania-world-model/1.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    results = payload.get("Results", payload) if isinstance(payload, dict) else payload
+    """Download up to `count` distinct-player replays for a TMNF-Exchange track ID and convert to .txt."""
+    results: List[Dict[str, Any]] = []
+    after_id: Optional[int] = None
+    while len(results) < count:
+        page_size = min(100, count - len(results))
+        url = (
+            f"https://tmnf.exchange/api/replays?trackId={track_id}&count={page_size}&best=1"
+            f"&fields=ReplayId,ReplayTime,User.Name"
+        )
+        if after_id is not None:
+            url += f"&after={after_id}"
+        req = urllib.request.Request(url, headers={"User-Agent": "trackmania-world-model/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        page = payload.get("Results", payload) if isinstance(payload, dict) else payload
+        if not page:
+            break
+        results.extend(page)
+        after_id = int(page[-1]["ReplayId"])
+        if isinstance(payload, dict) and not payload.get("More", False):
+            break
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_lzo_shim()
 
-    written = 0
-    for item in results:
+    def _process_one(item: Dict[str, Any]) -> bool:
         rid = int(item["ReplayId"])
         rtime = int(item.get("ReplayTime", 0))
         user = str((item.get("User") or {}).get("Name", "player"))
@@ -113,8 +129,7 @@ def fetch_tmx_replays(track_id: int, count: int, out_dir: Path, cache_dir: Path)
         txt_path = out_dir / f"tmx_{track_id}_{rid}_{rtime}ms_{safe_user}.txt"
 
         if txt_path.exists():
-            written += 1
-            continue
+            return True
 
         try:
             if not gbx_path.exists():
@@ -128,9 +143,17 @@ def fetch_tmx_replays(track_id: int, count: int, out_dir: Path, cache_dir: Path)
             _, lines = extract_replay_gbx_to_tmi_txt(gbx_path)
             if len(lines) >= 4:
                 txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                written += 1
+                return True
         except Exception as exc:
             print(f"[fetch_replays] Skipping replay {rid}: {exc}", flush=True)
+        return False
+
+    written = 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_process_one, item) for item in results[:count]]
+        for fut in as_completed(futs):
+            if fut.result():
+                written += 1
 
     return written
 
