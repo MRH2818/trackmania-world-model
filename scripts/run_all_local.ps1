@@ -43,23 +43,30 @@ try {
     Write-Host "=== Trackmania World Model: Hands-Free Local Collect -> Modal 4x H100 ===" -ForegroundColor Cyan
 
     if (-not $SkipCollect) {
-        # 0. Pick a Python interpreter that has cv2, h5py, yaml, numpy (handles multiple Pythons / .venv)
+        # 0. Pick a Python interpreter that has cv2, h5py, yaml, numpy (handles conda / multiple Pythons / .venv)
         $PythonCandidates = @()
         $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
         if (Test-Path $VenvPy) { $PythonCandidates += $VenvPy }
-        $WherePy = @(where.exe python 2>$null)
-        if ($WherePy) { $PythonCandidates += $WherePy }
-        $PythonExe = $null
-        foreach ($cand in ($PythonCandidates | Select-Object -Unique)) {
-            if (-not (Test-Path $cand)) { continue }
-            & $cand -c "import cv2, h5py, yaml, numpy" 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                $PythonExe = $cand
-                break
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $WherePy = @(where.exe python 2>$null)
+            if ($WherePy) { $PythonCandidates += $WherePy }
+            $PyLauncherExe = (& py -3 -c "import sys; print(sys.executable)" 2>$null)
+            if ($PyLauncherExe) { $PythonCandidates += $PyLauncherExe }
+            $PythonExe = $null
+            foreach ($cand in ($PythonCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
+                & $cand -c "import cv2, h5py, yaml, numpy" 1>$null 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    $PythonExe = $cand
+                    break
+                }
             }
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
         if (-not $PythonExe) {
-            $PythonExe = ($PythonCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
+            $PythonExe = ($PythonCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1)
             if (-not $PythonExe) { throw "No python executable found on PATH." }
             Write-Host "[0/4] Installing missing collector dependencies into $PythonExe ..." -ForegroundColor Yellow
             & $PythonExe -m pip install -q -r (Join-Path $RepoRoot "requirements.txt")

@@ -20,13 +20,20 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PythonCandidates = @()
 $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 if (Test-Path $VenvPy) { $PythonCandidates += $VenvPy }
-$WherePy = @(where.exe python 2>$null)
-if ($WherePy) { $PythonCandidates += $WherePy }
-$PythonExe = $null
-foreach ($cand in ($PythonCandidates | Select-Object -Unique)) {
-    if (-not (Test-Path $cand)) { continue }
-    & $cand -c "import cv2, h5py, yaml, numpy" 2>$null
-    if ($LASTEXITCODE -eq 0) { $PythonExe = $cand; break }
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $WherePy = @(where.exe python 2>$null)
+    if ($WherePy) { $PythonCandidates += $WherePy }
+    $PyLauncherExe = (& py -3 -c "import sys; print(sys.executable)" 2>$null)
+    if ($PyLauncherExe) { $PythonCandidates += $PyLauncherExe }
+    $PythonExe = $null
+    foreach ($cand in ($PythonCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
+        & $cand -c "import cv2, h5py, yaml, numpy" 1>$null 2>$null
+        if ($LASTEXITCODE -eq 0) { $PythonExe = $cand; break }
+    }
+} finally {
+    $ErrorActionPreference = $prevEap
 }
 if (-not $PythonExe) { $PythonExe = "python" }
 
