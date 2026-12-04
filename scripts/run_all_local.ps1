@@ -43,6 +43,29 @@ try {
     Write-Host "=== Trackmania World Model: Hands-Free Local Collect -> Modal 4x H100 ===" -ForegroundColor Cyan
 
     if (-not $SkipCollect) {
+        # 0. Pick a Python interpreter that has cv2, h5py, yaml, numpy (handles multiple Pythons / .venv)
+        $PythonCandidates = @()
+        $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+        if (Test-Path $VenvPy) { $PythonCandidates += $VenvPy }
+        $WherePy = @(where.exe python 2>$null)
+        if ($WherePy) { $PythonCandidates += $WherePy }
+        $PythonExe = $null
+        foreach ($cand in ($PythonCandidates | Select-Object -Unique)) {
+            if (-not (Test-Path $cand)) { continue }
+            & $cand -c "import cv2, h5py, yaml, numpy" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $PythonExe = $cand
+                break
+            }
+        }
+        if (-not $PythonExe) {
+            $PythonExe = ($PythonCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
+            if (-not $PythonExe) { throw "No python executable found on PATH." }
+            Write-Host "[0/4] Installing missing collector dependencies into $PythonExe ..." -ForegroundColor Yellow
+            & $PythonExe -m pip install -q -r (Join-Path $RepoRoot "requirements.txt")
+        }
+        Write-Host "[1/4] Using Python: $PythonExe" -ForegroundColor Green
+
         # 1. Ensure TMInterface plugins are synced
         $PluginsDir = Join-Path $env:USERPROFILE "Documents\TMInterface\Plugins"
         New-Item -ItemType Directory -Force -Path $PluginsDir | Out-Null
@@ -100,7 +123,7 @@ try {
                 if ($count -le 0) { break }
 
                 Write-Host "      Worker $w -> port $port, episodes $startEp..$($startEp + $count - 1)" -ForegroundColor DarkGray
-                $CollectorProcs += Start-Process -FilePath "python" -NoNewWindow -PassThru -ArgumentList @(
+                $CollectorProcs += Start-Process -FilePath $PythonExe -NoNewWindow -PassThru -ArgumentList @(
                     "-m", "src.tmi_collector",
                     "--config", $Config,
                     "--track", $Track,

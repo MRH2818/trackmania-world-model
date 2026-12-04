@@ -16,8 +16,22 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$PythonCandidates = @()
+$VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+if (Test-Path $VenvPy) { $PythonCandidates += $VenvPy }
+$WherePy = @(where.exe python 2>$null)
+if ($WherePy) { $PythonCandidates += $WherePy }
+$PythonExe = $null
+foreach ($cand in ($PythonCandidates | Select-Object -Unique)) {
+    if (-not (Test-Path $cand)) { continue }
+    & $cand -c "import cv2, h5py, yaml, numpy" 2>$null
+    if ($LASTEXITCODE -eq 0) { $PythonExe = $cand; break }
+}
+if (-not $PythonExe) { $PythonExe = "python" }
+
 $perWorker = [Math]::Ceiling($TotalEpisodes / $Workers)
-Write-Host "Launching $Workers parallel TMNF collector workers ($perWorker episodes each = ~$TotalEpisodes total)..." -ForegroundColor Cyan
+Write-Host "Launching $Workers parallel TMNF collector workers ($perWorker episodes each = ~$TotalEpisodes total) using $PythonExe..." -ForegroundColor Cyan
 Write-Host "Make sure $Workers TMNF instances are running with TMInterface on ports $BasePort..$($BasePort + $Workers - 1)." -ForegroundColor Yellow
 
 $jobs = @()
@@ -28,7 +42,7 @@ for ($w = 0; $w -lt $Workers; $w++) {
     if ($count -le 0) { break }
 
     Write-Host "  Worker $w -> port $port, episodes $startEp..$($startEp + $count - 1)"
-    $jobs += Start-Process -FilePath "python" -ArgumentList @(
+    $jobs += Start-Process -FilePath $PythonExe -ArgumentList @(
         "-m", "src.tmi_collector",
         "--config", $Config,
         "--output-dir", $OutputDir,
