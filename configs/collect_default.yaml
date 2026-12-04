@@ -36,11 +36,12 @@ record_telemetry: true
 
 # Diverse policy mix to avoid leaderboard-only distribution collapse
 policy_mix:
-  sticky_explorer: 0.35     # Smooth random driving + drifting + crashes + off-track recovery
-  noisy_replay: 0.45        # Expert .txt replay with random mid-run steering/braking perturbations
-  crash_and_reverse: 0.20   # Deliberate braking, reversing, slow turns, and wall impacts
+  clean_replay: 0.25        # Pure real human/author replays through the full track (loops cleanly on finish)
+  noisy_replay: 0.35        # Expert .txt replay with mild noise & mid-run branch-offs into exploration
+  sticky_explorer: 0.25     # Smooth random driving + drifting + crashes + off-track recovery
+  crash_and_reverse: 0.15   # Deliberate braking, reversing, slow turns, and wall impacts
 
-# Optional directory of TMInterface .txt input replays for noisy_replay policy
+# Optional directory of TMInterface .txt input replays for clean_replay & noisy_replay policies
 replay_inputs_dir: "data/replays_txt"
-replay_perturb_prob: 0.35
-replay_noise_scale: 0.25
+replay_perturb_prob: 0.45
+replay_noise_scale: 0.06

@@ -210,6 +210,15 @@ class NoisyReplayPolicy(BasePolicy):
         )
 
 
+class CleanReplayPolicy(NoisyReplayPolicy):
+    """Plays back real TMInterface .txt replays cleanly with zero noise or branch-off."""
+
+    name = "clean_replay"
+
+    def __init__(self, replay_paths: List[Path]) -> None:
+        super().__init__(replay_paths=replay_paths, perturb_prob=0.0, step_noise_prob=0.0)
+
+
 class ExternalAgentPolicy(BasePolicy):
     """Wraps an external policy (e.g., a Linesight RL checkpoint) with epsilon noise."""
 

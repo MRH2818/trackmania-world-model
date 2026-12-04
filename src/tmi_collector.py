@@ -31,6 +31,7 @@ import numpy as np
 from .actions import ACTION_NAMES, PhysicsProfile, TrackmaniaAction
 from .policies import (
     BasePolicy,
+    CleanReplayPolicy,
     CrashAndReversePolicy,
     MixedPolicyScheduler,
     NoisyReplayPolicy,
@@ -214,6 +215,7 @@ def build_policy_scheduler(cfg: CollectorConfig) -> MixedPolicyScheduler:
     available: Dict[str, BasePolicy] = {
         "sticky_explorer": StickyExplorerPolicy(),
         "crash_and_reverse": CrashAndReversePolicy(),
+        "clean_replay": CleanReplayPolicy(replay_paths=replay_files),
         "noisy_replay": NoisyReplayPolicy(
             replay_paths=replay_files,
             perturb_prob=cfg.replay_perturb_prob,
@@ -520,6 +522,8 @@ class TMI2SocketCollector:
         pending_action = TrackmaniaAction().with_physics(current_physics)
         pending_state = TelemetryState()
         step_idx = 0
+        last_time_ms = -1
+        stalled_race_ticks = 0
 
         while len(frames) < self.cfg.episode_length:
             try:
@@ -537,17 +541,31 @@ class TMI2SocketCollector:
                     self._set_physics(current_physics)
                     self._send_cmd(TMI2MessageType.C_GIVE_UP)
                 elif time_ms >= 0:
-                    if physics_switch is not None and step_idx == physics_switch[0]:
-                        current_physics = physics_switch[1]
-                        self._set_physics(current_physics)
-                    if self.cfg.record_telemetry:
-                        pending_state = self._get_simulation_state(time_ms)
-                    pending_action = policy.act(step_idx, time_ms, self.rng).with_physics(current_physics)
-                    self._set_inputs(pending_action)
-                    # Python_Link.as resets next_frame_requested_H = -1 after each Render(),
-                    # so we must request a fresh frame on every step!
-                    self._request_frame()
-                    step_idx += 1
+                    # When C_PREVENT_SIMULATION_FINISH is active and the car crosses the finish line,
+                    # RaceTime stops advancing while TickTime keeps firing. Restart cleanly so replays loop!
+                    if time_ms == last_time_ms and time_ms > 0:
+                        stalled_race_ticks += 1
+                    else:
+                        stalled_race_ticks = 0
+                    last_time_ms = time_ms
+
+                    if stalled_race_ticks >= 3:
+                        stalled_race_ticks = 0
+                        last_time_ms = -1
+                        self._send_cmd(TMI2MessageType.C_GIVE_UP)
+                        policy.reset(self.rng)
+                    else:
+                        if physics_switch is not None and step_idx == physics_switch[0]:
+                            current_physics = physics_switch[1]
+                            self._set_physics(current_physics)
+                        if self.cfg.record_telemetry:
+                            pending_state = self._get_simulation_state(time_ms)
+                        pending_action = policy.act(step_idx, time_ms, self.rng).with_physics(current_physics)
+                        self._set_inputs(pending_action)
+                        # Python_Link.as resets next_frame_requested_H = -1 after each Render(),
+                        # so we must request a fresh frame on every step!
+                        self._request_frame()
+                        step_idx += 1
                 self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
 
             elif msg_type == TMI2MessageType.SC_REQUESTED_FRAME_SYNC:
