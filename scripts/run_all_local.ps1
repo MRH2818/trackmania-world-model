@@ -73,8 +73,9 @@ try {
         }
         Write-Host "[1/4] Using Python: $PythonExe" -ForegroundColor Green
 
-        # 1. Ensure TMInterface plugins are synced
-        $PluginsDir = Join-Path $env:USERPROFILE "Documents\TMInterface\Plugins"
+        # 1. Ensure TMInterface plugins are synced to the true Windows Documents folder (handles OneDrive!)
+        $DocsDir = [Environment]::GetFolderPath("MyDocuments")
+        $PluginsDir = Join-Path $DocsDir "TMInterface\Plugins"
         New-Item -ItemType Directory -Force -Path $PluginsDir | Out-Null
         Copy-Item -Path (Join-Path $RepoRoot "tmi_plugins\Physics_Mod.as") -Destination (Join-Path $PluginsDir "Physics_Mod.as") -Force
         $PythonLinkDst = Join-Path $PluginsDir "Python_Link.as"
@@ -82,6 +83,7 @@ try {
             Write-Host "[1/4] Downloading Linesight Python_Link.as -> $PythonLinkDst ..." -ForegroundColor Cyan
             Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Linesight-RL/linesight/main/trackmania_rl/tmi_interaction/Python_Link.as" -OutFile $PythonLinkDst -UseBasicParsing
         }
+        Write-Host "[1/4] Plugins synced -> $PluginsDir" -ForegroundColor Green
 
         # 2. Locate TMLoader.exe
         if ($TMLoaderPath -eq "") {
@@ -115,7 +117,7 @@ try {
             for ($w = 0; $w -lt $Workers; $w++) {
                 $port = $BasePort + $w
                 $LoaderProcs += Start-Process -FilePath $TMLoaderPath -WorkingDirectory $LoaderDir -ArgumentList @(
-                    "run", "TmForever", $TMLoaderProfile, "/configstring=set custom_port $port"
+                    "run", "TmForever", $TMLoaderProfile, "`"/configstring=set custom_port $port`""
                 ) -PassThru
                 Start-Sleep -Seconds 3
             }

@@ -360,38 +360,53 @@ class TMI2SocketCollector:
             )
 
         self.sock = sock
+        print(f"[tmi2] Connected to {host}:{self.cfg.tmi_port}, waiting for TMInterface handshake...", flush=True)
 
-        # Complete initial SC_ON_CONNECT_SYNC handshake if Python_Link.as sends it on accept
-        if auto_load_map:
-            self.sock.settimeout(5.0)
+        # Wait for Python_Link.as OnConnect() -> SC_ON_CONNECT_SYNC (or an already-running SC_RUN_STEP_SYNC).
+        # CRITICAL: Python_Link.as only executes HandleMessage() while blocked inside WaitForResponse(),
+        # so we MUST send all setup commands BEFORE acknowledging SC_ON_CONNECT_SYNC!
+        track_gbx = (
+            self.cfg.track_name
+            if self.cfg.track_name.lower().endswith(".gbx")
+            else f"{self.cfg.track_name}.Challenge.Gbx"
+        )
+        self.sock.settimeout(30.0)
+        handshake_deadline = time.time() + max(30, wait_timeout_s)
+        synced = False
+        while time.time() < handshake_deadline:
             try:
                 first_msg = struct.unpack("i", _recv_exact(self.sock, 4))[0]
-                if first_msg == TMI2MessageType.SC_ON_CONNECT_SYNC:
-                    self._send_cmd(TMI2MessageType.SC_ON_CONNECT_SYNC)
-                elif first_msg == TMI2MessageType.SC_RUN_STEP_SYNC:
-                    _recv_exact(self.sock, 4)
-                    self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
             except socket.timeout:
-                pass
-            self.sock.settimeout(timeout_s)
+                continue
 
-            track_gbx = (
-                self.cfg.track_name
-                if self.cfg.track_name.lower().endswith(".gbx")
-                else f"{self.cfg.track_name}.Challenge.Gbx"
-            )
-            self._execute_command(f"map {track_gbx}")
+            if first_msg == TMI2MessageType.SC_ON_CONNECT_SYNC:
+                self._send_u32(TMI2MessageType.C_SET_TIMEOUT, 15000)
+                self._send_i32(TMI2MessageType.C_SET_ON_STEP_PERIOD, self.cfg.step_period_ms)
+                self._send_f32(TMI2MessageType.C_SET_SPEED, self.cfg.game_speed)
+                self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
+                if auto_load_map:
+                    print(f"[tmi2] Sending `map {track_gbx}`...", flush=True)
+                    self._execute_command(f"map {track_gbx}")
+                self._send_cmd(TMI2MessageType.SC_ON_CONNECT_SYNC)
+                synced = True
+                break
+            elif first_msg == TMI2MessageType.SC_RUN_STEP_SYNC:
+                _recv_exact(self.sock, 4)
+                self._send_u32(TMI2MessageType.C_SET_TIMEOUT, 15000)
+                self._send_i32(TMI2MessageType.C_SET_ON_STEP_PERIOD, self.cfg.step_period_ms)
+                self._send_f32(TMI2MessageType.C_SET_SPEED, self.cfg.game_speed)
+                self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
+                self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
+                synced = True
+                break
 
-        self._send_i32(TMI2MessageType.C_SET_ON_STEP_PERIOD, self.cfg.step_period_ms)
-        self._send_f32(TMI2MessageType.C_SET_SPEED, self.cfg.game_speed)
-        self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
-        # Request RGBA frames at target resolution directly from TMInterface
-        self.sock.sendall(
-            struct.pack("iii", TMI2MessageType.C_REQUEST_FRAME, self.cfg.frame_width, self.cfg.frame_height)
-        )
+        if not synced:
+            raise TimeoutError(f"Connected to {host}:{self.cfg.tmi_port}, but never received TMInterface sync.")
 
+        self.sock.settimeout(timeout_s)
         if auto_load_map:
             self._wait_for_map_ready(track_gbx, timeout_s=60.0)
+            print(f"[tmi2] Track '{track_gbx}' is loaded and stepping!", flush=True)
 
     def _wait_for_map_ready(self, track_gbx: str, timeout_s: float = 60.0) -> None:
         """Pump TMInterface sync messages until the requested track is loaded and stepping."""
@@ -406,10 +421,11 @@ class TMI2SocketCollector:
                 continue
 
             if msg_type == TMI2MessageType.SC_ON_CONNECT_SYNC:
-                self._send_cmd(TMI2MessageType.SC_ON_CONNECT_SYNC)
                 self._execute_command(f"map {track_gbx}")
+                self._send_cmd(TMI2MessageType.SC_ON_CONNECT_SYNC)
             elif msg_type == TMI2MessageType.SC_RUN_STEP_SYNC:
                 _recv_exact(self.sock, 4)
+                self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
                 self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
                 return
             elif msg_type == TMI2MessageType.SC_REQUESTED_FRAME_SYNC:
@@ -441,9 +457,19 @@ class TMI2SocketCollector:
         assert self.sock is not None
         self.sock.sendall(struct.pack("ii", int(msg), int(val)))
 
+    def _send_u32(self, msg: TMI2MessageType, val: int) -> None:
+        assert self.sock is not None
+        self.sock.sendall(struct.pack("iI", int(msg), int(val)))
+
     def _send_f32(self, msg: TMI2MessageType, val: float) -> None:
         assert self.sock is not None
         self.sock.sendall(struct.pack("if", int(msg), float(val)))
+
+    def _request_frame(self) -> None:
+        assert self.sock is not None
+        self.sock.sendall(
+            struct.pack("iii", int(TMI2MessageType.C_REQUEST_FRAME), self.cfg.frame_width, self.cfg.frame_height)
+        )
 
     def _set_inputs(self, act: TrackmaniaAction) -> None:
         assert self.sock is not None
@@ -484,8 +510,7 @@ class TMI2SocketCollector:
     ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
         assert self.sock is not None
         current_physics = physics_init
-        self._set_physics(current_physics)
-        self._send_cmd(TMI2MessageType.C_GIVE_UP)
+        episode_initialized = False
         frames: List[np.ndarray] = []
         actions: List[np.ndarray] = []
         states: List[np.ndarray] = []
@@ -500,7 +525,12 @@ class TMI2SocketCollector:
 
             if msg_type == TMI2MessageType.SC_RUN_STEP_SYNC:
                 time_ms = struct.unpack("i", _recv_exact(self.sock, 4))[0]
-                if time_ms >= 0:
+                if not episode_initialized:
+                    episode_initialized = True
+                    self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
+                    self._set_physics(current_physics)
+                    self._send_cmd(TMI2MessageType.C_GIVE_UP)
+                elif time_ms >= 0:
                     if physics_switch is not None and step_idx == physics_switch[0]:
                         current_physics = physics_switch[1]
                         self._set_physics(current_physics)
@@ -508,6 +538,9 @@ class TMI2SocketCollector:
                         pending_state = self._get_simulation_state(time_ms)
                     pending_action = policy.act(step_idx, time_ms, self.rng).with_physics(current_physics)
                     self._set_inputs(pending_action)
+                    # Python_Link.as resets next_frame_requested_H = -1 after each Render(),
+                    # so we must request a fresh frame on every step!
+                    self._request_frame()
                     step_idx += 1
                 self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
 

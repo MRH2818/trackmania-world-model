@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $InstallersDir = Join-Path $RepoRoot "tools\installers"
 $TMLoaderDir = Join-Path $RepoRoot "tools\tmloader"
-$PluginsDir = Join-Path $env:USERPROFILE "Documents\TMInterface\Plugins"
+$PluginsDir = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "TMInterface\Plugins"
 
 $TmnfUrl = "https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe"
 $PatchUrl = "http://files2.trackmaniaforever.com/TmUnitedForever_Update_2010-03-15_Setup.exe"
