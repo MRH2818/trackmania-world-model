@@ -522,7 +522,12 @@ class TMI2SocketCollector:
         step_idx = 0
 
         while len(frames) < self.cfg.episode_length:
-            msg_type = struct.unpack("i", _recv_exact(self.sock, 4))[0]
+            try:
+                msg_type = struct.unpack("i", _recv_exact(self.sock, 4))[0]
+            except socket.timeout:
+                if not episode_initialized:
+                    continue
+                raise
 
             if msg_type == TMI2MessageType.SC_RUN_STEP_SYNC:
                 time_ms = struct.unpack("i", _recv_exact(self.sock, 4))[0]

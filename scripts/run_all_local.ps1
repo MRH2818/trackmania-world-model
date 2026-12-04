@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Hands-free end-to-end runner:
       1. Syncs TMInterface plugins (Physics_Mod.as + Python_Link.as)
@@ -32,7 +32,8 @@ param(
     [string]$WandbProject = "",
     [switch]$SkipCollect,
     [switch]$SkipTrain,
-    [switch]$KeepGameOpen
+    [switch]$KeepGameOpen,
+    [switch]$ManualMap
 )
 
 $ErrorActionPreference = "Stop"
@@ -149,7 +150,7 @@ try {
                 if ($count -le 0) { break }
 
                 Write-Host "      Worker $w -> port $port, episodes $startEp..$($startEp + $count - 1)" -ForegroundColor DarkGray
-                $CollectorProcs += Start-Process -FilePath $PythonExe -NoNewWindow -PassThru -ArgumentList @(
+                $WorkerArgs = @(
                     "-m", "src.tmi_collector",
                     "--config", $Config,
                     "--track", $Track,
@@ -158,11 +159,17 @@ try {
                     "--tmi-port", "$port",
                     "--start-episode", "$startEp",
                     "--num-episodes", "$count",
-                    "--auto-load-map",
                     "--connect-timeout", "$ConnectTimeout"
                 )
+                if (-not $ManualMap) {
+                    $WorkerArgs += "--auto-load-map"
+                }
+                $CollectorProcs += Start-Process -FilePath $PythonExe -NoNewWindow -PassThru -ArgumentList $WorkerArgs
             }
 
+            if ($ManualMap) {
+                Write-Host "      Navigate to '$Track' in each TMNF window — workers will take over automatically!" -ForegroundColor Yellow
+            }
             Write-Host "      Collecting hands-free... (press Ctrl+C to stop safely; re-running auto-resumes)" -ForegroundColor Green
             $CollectorProcs | Wait-Process
 
