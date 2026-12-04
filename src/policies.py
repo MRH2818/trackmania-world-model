@@ -215,8 +215,20 @@ class CleanReplayPolicy(NoisyReplayPolicy):
 
     name = "clean_replay"
 
-    def __init__(self, replay_paths: List[Path]) -> None:
+    def __init__(self, replay_paths: List[Path], fixed_index: Optional[int] = None) -> None:
         super().__init__(replay_paths=replay_paths, perturb_prob=0.0, step_noise_prob=0.0)
+        self.fixed_index = fixed_index
+
+    def reset(self, rng: np.random.Generator) -> None:
+        self._fallback.reset(rng)
+        if not self.replays:
+            self._active_events = []
+            self._branch_off_ms = 0
+            return
+        idx = self.fixed_index % len(self.replays) if self.fixed_index is not None else int(rng.integers(0, len(self.replays)))
+        self._active_events = self.replays[idx]
+        self._max_replay_ms = max((e.end_ms for e in self._active_events), default=0)
+        self._branch_off_ms = None
 
 
 class ExternalAgentPolicy(BasePolicy):

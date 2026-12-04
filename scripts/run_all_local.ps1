@@ -156,9 +156,11 @@ try {
                     "--track", $Track,
                     "--output-dir", $OutputDir,
                     "--worker-id", "$w",
+                    "--num-workers", "$Workers",
                     "--tmi-port", "$port",
                     "--start-episode", "$startEp",
                     "--num-episodes", "$count",
+                    "--replays-first",
                     "--connect-timeout", "$ConnectTimeout"
                 )
                 if (-not $ManualMap) {

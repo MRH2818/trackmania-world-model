@@ -382,7 +382,7 @@ class TMI2SocketCollector:
                 continue
 
             if first_msg == TMI2MessageType.SC_ON_CONNECT_SYNC:
-                self._send_u32(TMI2MessageType.C_SET_TIMEOUT, 15000)
+                self._send_u32(TMI2MessageType.C_SET_TIMEOUT, 60000)
                 self._send_i32(TMI2MessageType.C_SET_ON_STEP_PERIOD, self.cfg.step_period_ms)
                 self._send_f32(TMI2MessageType.C_SET_SPEED, self.cfg.game_speed)
                 self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
@@ -395,7 +395,7 @@ class TMI2SocketCollector:
                 break
             elif first_msg == TMI2MessageType.SC_RUN_STEP_SYNC:
                 _recv_exact(self.sock, 4)
-                self._send_u32(TMI2MessageType.C_SET_TIMEOUT, 15000)
+                self._send_u32(TMI2MessageType.C_SET_TIMEOUT, 60000)
                 self._send_i32(TMI2MessageType.C_SET_ON_STEP_PERIOD, self.cfg.step_period_ms)
                 self._send_f32(TMI2MessageType.C_SET_SPEED, self.cfg.game_speed)
                 self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
@@ -605,9 +605,12 @@ def run_collection(
     seed: int = 42,
     auto_load_map: bool = False,
     connect_timeout_s: int = 15,
+    num_workers: int = 1,
+    replays_first: bool = False,
 ) -> List[Path]:
     scheduler = build_policy_scheduler(cfg)
     physics_sampler = PhysicsSampler(cfg.physics_variation)
+    replay_files = sorted(cfg.replay_inputs_dir.glob("*.txt")) if cfg.replay_inputs_dir.is_dir() else []
     rng = np.random.default_rng(seed + worker_id * 10_000)
     worker_dir = cfg.output_dir / f"worker_{worker_id:02d}"
     worker_dir.mkdir(parents=True, exist_ok=True)
@@ -629,13 +632,44 @@ def run_collection(
             if out_path.exists():
                 saved.append(out_path)
                 continue
-            policy = scheduler.sample_policy(rng)
-            physics_init, physics_switch = physics_sampler.sample_episode_schedule(cfg.episode_length, rng)
-            frames, actions, states = collector.collect_episode(
-                policy,
-                physics_init=physics_init,
-                physics_switch=physics_switch,
-            )
+
+            replay_idx = i * max(1, num_workers) + worker_id
+            replay_source = ""
+            if replays_first and replay_idx < len(replay_files):
+                replay_path = replay_files[replay_idx]
+                replay_source = replay_path.name
+                policy: BasePolicy = CleanReplayPolicy(replay_paths=[replay_path], fixed_index=0)
+                policy.reset(rng)
+                # Exact replays run under nominal native physics so the recorded inputs finish cleanly
+                physics_init = PhysicsProfile(1.0, 1.0)
+                physics_switch = None
+            else:
+                policy = scheduler.sample_policy(rng)
+                physics_init, physics_switch = physics_sampler.sample_episode_schedule(cfg.episode_length, rng)
+
+            # Auto-reconnect & retry on transient socket stalls/timeouts
+            max_attempts = 5 if cfg.tmi_backend == "tmi2" else 1
+            for attempt in range(max_attempts):
+                try:
+                    frames, actions, states = collector.collect_episode(
+                        policy,
+                        physics_init=physics_init,
+                        physics_switch=physics_switch,
+                    )
+                    break
+                except (OSError, ConnectionError, TimeoutError) as exc:
+                    if attempt + 1 >= max_attempts:
+                        raise
+                    print(
+                        f"[worker {worker_id}] ep {ep_idx} stalled/disconnected ({exc}); "
+                        f"reconnecting (attempt {attempt + 2}/{max_attempts})...",
+                        flush=True,
+                    )
+                    collector.close()
+                    time.sleep(2.0)
+                    collector.connect(wait_timeout_s=connect_timeout_s, auto_load_map=auto_load_map)
+                    policy.reset(rng)
+
             write_episode_hdf5(
                 out_path=out_path,
                 frames_bgr=frames,
@@ -644,6 +678,7 @@ def run_collection(
                 metadata={
                     "track_name": cfg.track_name,
                     "policy_name": policy.name,
+                    "replay_source": replay_source,
                     "step_period_ms": cfg.step_period_ms,
                     "episode_length": cfg.episode_length,
                     "frame_height": cfg.frame_height,
@@ -656,9 +691,10 @@ def run_collection(
             )
             saved.append(out_path)
             elapsed = time.time() - t0
+            src_tag = f", replay={replay_source}" if replay_source else ""
             print(
                 f"[worker {worker_id}] saved {out_path.name} "
-                f"({len(frames)} steps, policy={policy.name}, "
+                f"({len(frames)} steps, policy={policy.name}{src_tag}, "
                 f"g={physics_init.gravity_scale:.2f}, v={physics_init.speed_scale:.2f}, "
                 f"{i + 1}/{cfg.num_episodes}, {elapsed:.1f}s)",
                 flush=True,
@@ -679,8 +715,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--num-episodes", type=int, default=None, help="Override num_episodes")
     p.add_argument("--episode-length", type=int, default=None, help="Override episode_length")
     p.add_argument("--worker-id", type=int, default=0, help="Worker index for parallel instances")
+    p.add_argument("--num-workers", type=int, default=1, help="Total parallel workers (used to shard exact replays)")
     p.add_argument("--start-episode", type=int, default=0, help="Starting episode index")
     p.add_argument("--tmi-port", type=int, default=None, help="Override TMInterface2 socket port")
+    p.add_argument(
+        "--replays-first",
+        action="store_true",
+        help="Deterministically collect every exact .txt replay under native physics before mixed exploration",
+    )
     p.add_argument(
         "--auto-load-map",
         action="store_true",
@@ -722,6 +764,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         seed=args.seed,
         auto_load_map=args.auto_load_map,
         connect_timeout_s=args.connect_timeout,
+        num_workers=args.num_workers,
+        replays_first=args.replays_first,
     )
 
 
