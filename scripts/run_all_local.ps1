@@ -78,12 +78,29 @@ try {
         $PluginsDir = Join-Path $DocsDir "TMInterface\Plugins"
         New-Item -ItemType Directory -Force -Path $PluginsDir | Out-Null
         Copy-Item -Path (Join-Path $RepoRoot "tmi_plugins\Physics_Mod.as") -Destination (Join-Path $PluginsDir "Physics_Mod.as") -Force
-        $PythonLinkDst = Join-Path $PluginsDir "Python_Link.as"
-        if (-not (Test-Path $PythonLinkDst)) {
-            Write-Host "[1/4] Downloading Linesight Python_Link.as -> $PythonLinkDst ..." -ForegroundColor Cyan
-            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Linesight-RL/linesight/main/trackmania_rl/tmi_interaction/Python_Link.as" -OutFile $PythonLinkDst -UseBasicParsing
-        }
+        Copy-Item -Path (Join-Path $RepoRoot "tmi_plugins\Python_Link.as") -Destination (Join-Path $PluginsDir "Python_Link.as") -Force
         Write-Host "[1/4] Plugins synced -> $PluginsDir" -ForegroundColor Green
+
+        # Ensure the target track .Challenge.Gbx is in My Challenges so TMInterface `map <name>` always finds it
+        $TrackGbx = if ($Track.ToLower().EndsWith(".gbx")) { $Track } else { "$Track.Challenge.Gbx" }
+        $MyChallengesDir = Join-Path $DocsDir "TmForever\Tracks\Challenges\My Challenges"
+        $TrackDst = Join-Path $MyChallengesDir $TrackGbx
+        if (-not (Test-Path $TrackDst)) {
+            $GameTrackRoots = @(
+                "${env:ProgramFiles(x86)}\TmNationsForever\GameData\Tracks",
+                "${env:ProgramFiles}\TmNationsForever\GameData\Tracks",
+                "${env:ProgramFiles(x86)}\Steam\steamapps\common\TrackMania Nations Forever\GameData\Tracks"
+            ) | Where-Object { Test-Path $_ }
+            foreach ($groot in $GameTrackRoots) {
+                $foundTrack = Get-ChildItem -Path $groot -Filter $TrackGbx -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($foundTrack) {
+                    New-Item -ItemType Directory -Force -Path $MyChallengesDir | Out-Null
+                    Copy-Item -Path $foundTrack.FullName -Destination $TrackDst -Force
+                    Write-Host "[1/4] Copied $TrackGbx -> $MyChallengesDir" -ForegroundColor Green
+                    break
+                }
+            }
+        }
 
         # 2. Locate TMLoader.exe
         if ($TMLoaderPath -eq "") {
@@ -117,7 +134,7 @@ try {
             for ($w = 0; $w -lt $Workers; $w++) {
                 $port = $BasePort + $w
                 $LoaderProcs += Start-Process -FilePath $TMLoaderPath -WorkingDirectory $LoaderDir -ArgumentList @(
-                    "run", "TmForever", $TMLoaderProfile, "`"/configstring=set custom_port $port`""
+                    "run", "TmForever", $TMLoaderProfile, "`"/configstring=set custom_port $port; set skip_map_load_screens true`""
                 ) -PassThru
                 Start-Sleep -Seconds 3
             }

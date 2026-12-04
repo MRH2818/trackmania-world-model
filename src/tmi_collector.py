@@ -385,7 +385,8 @@ class TMI2SocketCollector:
                 self._send_f32(TMI2MessageType.C_SET_SPEED, self.cfg.game_speed)
                 self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
                 if auto_load_map:
-                    print(f"[tmi2] Sending `map {track_gbx}`...", flush=True)
+                    print(f"[tmi2] Enabling skip_map_load_screens and sending `map {track_gbx}`...", flush=True)
+                    self._execute_command("set skip_map_load_screens true")
                     self._execute_command(f"map {track_gbx}")
                 self._send_cmd(TMI2MessageType.SC_ON_CONNECT_SYNC)
                 synced = True
