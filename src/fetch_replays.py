@@ -33,8 +33,20 @@ def _ensure_lzo_shim() -> None:
         sys.modules["lzo"] = lzo_mod
 
 
-def extract_replay_gbx_to_tmi_txt(gbx_path: Path) -> Tuple[int, List[str]]:
-    """Extract (race_time_ms, tmi_script_lines) from a TMNF .Replay.gbx file."""
+def extract_replay_gbx_to_tmi_txt(
+    gbx_path: Path,
+    keyboard_only: bool = True,
+) -> Tuple[int, List[str]]:
+    """Extract (race_time_ms, tmi_script_lines) from a TMNF .Replay.gbx file.
+
+    When `keyboard_only=True` (default), replays containing analog `Steer` or `Gas`
+    events are skipped because thresholding partial analog steering (e.g. 18%) to
+    100% digital left/right causes immediate wall crashes.
+
+    In TMNF CTN_GHOST control_entries, timestamps are recorded 10 ms ahead of
+    TMInterface's `simManager.RaceTime` (e.g. Accelerate at t=10 -> RaceTime=0),
+    so we subtract 10 ms to align with `OnRunStep(RaceTime)`.
+    """
     _ensure_lzo_shim()
     from pygbx import Gbx, GbxType
 
@@ -42,6 +54,11 @@ def extract_replay_gbx_to_tmi_txt(gbx_path: Path) -> Tuple[int, List[str]]:
     ghost = gbx.get_class_by_id(GbxType.CTN_GHOST)
     if ghost is None or not getattr(ghost, "control_entries", None):
         return 0, []
+
+    if keyboard_only:
+        event_names = {str(e.event_name) for e in ghost.control_entries}
+        if "Steer" in event_names or "Gas" in event_names:
+            return 0, []
 
     race_time_ms = int(getattr(ghost, "race_time", 0) or 0)
     lines: List[str] = [f"# Source: {gbx_path.name} (race_time_ms={race_time_ms})"]
@@ -55,9 +72,10 @@ def extract_replay_gbx_to_tmi_txt(gbx_path: Path) -> Tuple[int, List[str]]:
         lines.append(f"{max(0, t_ms)} {cmd} {key}")
 
     for entry in ghost.control_entries:
-        t_ms = int(entry.time)
-        if t_ms < 0:
+        raw_t = int(entry.time)
+        if raw_t < 0:
             continue
+        t_ms = max(0, raw_t - 10)
         name = str(entry.event_name)
         enabled = bool(entry.enabled)
 
@@ -93,32 +111,24 @@ def extract_replay_gbx_to_tmi_txt(gbx_path: Path) -> Tuple[int, List[str]]:
     return race_time_ms, lines
 
 
-def fetch_tmx_replays(track_id: int, count: int, out_dir: Path, cache_dir: Path) -> int:
-    """Download up to `count` distinct-player replays for a TMNF-Exchange track ID and convert to .txt."""
-    results: List[Dict[str, Any]] = []
-    after_id: Optional[int] = None
-    while len(results) < count:
-        page_size = min(100, count - len(results))
-        url = (
-            f"https://tmnf.exchange/api/replays?trackId={track_id}&count={page_size}&best=1"
-            f"&fields=ReplayId,ReplayTime,User.Name"
-        )
-        if after_id is not None:
-            url += f"&after={after_id}"
-        req = urllib.request.Request(url, headers={"User-Agent": "trackmania-world-model/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        page = payload.get("Results", payload) if isinstance(payload, dict) else payload
-        if not page:
-            break
-        results.extend(page)
-        after_id = int(page[-1]["ReplayId"])
-        if isinstance(payload, dict) and not payload.get("More", False):
-            break
+def fetch_tmx_replays(
+    track_id: int,
+    count: int,
+    out_dir: Path,
+    cache_dir: Path,
+    keyboard_only: bool = True,
+    max_scan: Optional[int] = None,
+) -> int:
+    """Download distinct-player replays from TMNF-Exchange until `count` valid scripts are extracted.
 
+    Paginates through TMX in batches of 100, skipping analog replays when `keyboard_only=True`,
+    and stops once `count` scripts are written (or `max_scan` candidates have been inspected).
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     _ensure_lzo_shim()
+
+    scan_limit = max_scan if max_scan is not None else max(count * 8, 2000)
 
     def _process_one(item: Dict[str, Any]) -> bool:
         rid = int(item["ReplayId"])
@@ -128,7 +138,7 @@ def fetch_tmx_replays(track_id: int, count: int, out_dir: Path, cache_dir: Path)
         gbx_path = cache_dir / f"tmx_{track_id}_{rid}.Replay.gbx"
         txt_path = out_dir / f"tmx_{track_id}_{rid}_{rtime}ms_{safe_user}.txt"
 
-        if txt_path.exists():
+        if txt_path.exists() or any(out_dir.glob(f"*tmx_{track_id}_{rid}_*.txt")):
             return True
 
         try:
@@ -140,7 +150,7 @@ def fetch_tmx_replays(track_id: int, count: int, out_dir: Path, cache_dir: Path)
                 with urllib.request.urlopen(dl_req, timeout=20) as dl:
                     gbx_path.write_bytes(dl.read())
 
-            _, lines = extract_replay_gbx_to_tmi_txt(gbx_path)
+            _, lines = extract_replay_gbx_to_tmi_txt(gbx_path, keyboard_only=keyboard_only)
             if len(lines) >= 4:
                 txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 return True
@@ -149,11 +159,40 @@ def fetch_tmx_replays(track_id: int, count: int, out_dir: Path, cache_dir: Path)
         return False
 
     written = 0
+    scanned = 0
+    after_id: Optional[int] = None
+
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futs = [pool.submit(_process_one, item) for item in results[:count]]
-        for fut in as_completed(futs):
-            if fut.result():
-                written += 1
+        while written < count and scanned < scan_limit:
+            page_size = min(100, scan_limit - scanned)
+            url = (
+                f"https://tmnf.exchange/api/replays?trackId={track_id}&count={page_size}&best=1"
+                f"&fields=ReplayId,ReplayTime,User.Name"
+            )
+            if after_id is not None:
+                url += f"&after={after_id}"
+            req = urllib.request.Request(url, headers={"User-Agent": "trackmania-world-model/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            page = payload.get("Results", payload) if isinstance(payload, dict) else payload
+            if not page:
+                break
+
+            scanned += len(page)
+            after_id = int(page[-1]["ReplayId"])
+
+            futs = [pool.submit(_process_one, item) for item in page]
+            for fut in as_completed(futs):
+                if fut.result():
+                    written += 1
+
+            print(
+                f"[fetch_replays] Scanned {scanned} TMX replays -> {written}/{count} keyboard-only scripts ready...",
+                flush=True,
+            )
+
+            if isinstance(payload, dict) and not payload.get("More", False):
+                break
 
     return written
 
@@ -169,7 +208,8 @@ def extract_local_replays(paths: List[Path], out_dir: Path) -> int:
             if len(lines) >= 4:
                 stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in p.stem)
                 out_path = out_dir / f"local_{stem}_{rtime}ms.txt"
-                out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                if not out_path.exists():
+                    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 written += 1
         except Exception as exc:
             print(f"[fetch_replays] Skipping local {p.name}: {exc}", flush=True)
@@ -179,15 +219,19 @@ def extract_local_replays(paths: List[Path], out_dir: Path) -> int:
 def main(argv: Optional[List[str]] = None) -> None:
     p = argparse.ArgumentParser(description="Fetch & extract TMInterface .txt replays for world-model collection.")
     p.add_argument("--tmx-track-id", type=int, default=2233, help="TMNF-Exchange track ID (2233 = A01-Race)")
-    p.add_argument("--count", type=int, default=20, help="Number of TMX replays to download")
-    p.add_argument("--out-dir", type=Path, default=Path("data/replays_txt"), help="Output .txt directory")
+    p.add_argument("--count", type=int, default=20, help="Number of TMX replays to download (0 = offline cache only)")
+    p.add_argument("--out-dir", type=Path, default=Path("tools/replays_txt"), help="Output .txt directory")
     p.add_argument("--cache-dir", type=Path, default=Path("tools/replays_gbx"), help="Cache dir for .Replay.gbx")
     p.add_argument("--local-gbx", type=Path, nargs="*", default=[], help="Extra local .Replay.gbx files to extract")
     args = p.parse_args(argv)
 
-    n_local = extract_local_replays(args.local_gbx, args.out_dir)
+    local_paths = list(args.local_gbx)
+    if args.count == 0 and not local_paths and args.cache_dir.is_dir():
+        local_paths = sorted(args.cache_dir.glob("*.gbx"))
+
+    n_local = extract_local_replays(local_paths, args.out_dir)
     n_tmx = fetch_tmx_replays(args.tmx_track_id, args.count, args.out_dir, args.cache_dir) if args.count > 0 else 0
-    total = len(list(args.out_dir.glob("*.txt")))
+    total = len(list(args.out_dir.glob("*.txt"))) if args.out_dir.is_dir() else 0
     print(f"[fetch_replays] Ready: {n_local} local + {n_tmx} TMX extracted -> {total} total scripts in {args.out_dir}")
 
 

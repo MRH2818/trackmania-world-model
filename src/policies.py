@@ -19,6 +19,7 @@ from .actions import TrackmaniaAction
 
 class BasePolicy:
     name: str = "base"
+    needs_10ms_ticks: bool = False
 
     def reset(self, rng: np.random.Generator) -> None:
         pass
@@ -161,17 +162,24 @@ class NoisyReplayPolicy(BasePolicy):
         replay_paths: List[Path],
         perturb_prob: float = 0.35,
         step_noise_prob: float = 0.08,
+        step_period_ms: int = 60,
     ) -> None:
         self.replays = [parse_tmi_input_script(p) for p in replay_paths if p.is_file()]
         self.perturb_prob = perturb_prob
         self.step_noise_prob = step_noise_prob
+        self.step_period_ms = max(1, int(step_period_ms))
+        self.needs_10ms_ticks = bool(self.replays)
         self._fallback = StickyExplorerPolicy()
         self._active_events: List[ReplayEvent] = []
         self._branch_off_ms: Optional[int] = None
         self._max_replay_ms: int = 0
+        self._last_fallback_action: TrackmaniaAction = TrackmaniaAction(gas=True)
+        self._last_noise_action: Optional[TrackmaniaAction] = None
 
     def reset(self, rng: np.random.Generator) -> None:
         self._fallback.reset(rng)
+        self._last_fallback_action = TrackmaniaAction(gas=True)
+        self._last_noise_action = None
         if not self.replays:
             self._active_events = []
             self._branch_off_ms = 0
@@ -186,21 +194,39 @@ class NoisyReplayPolicy(BasePolicy):
             self._branch_off_ms = None
 
     def act(self, step_idx: int, time_ms: int, rng: np.random.Generator) -> TrackmaniaAction:
-        if not self._active_events or (self._branch_off_ms is not None and time_ms >= self._branch_off_ms):
-            return self._fallback.act(step_idx, time_ms, rng)
-
-        if time_ms > self._max_replay_ms:
-            return self._fallback.act(step_idx, time_ms, rng)
+        in_fallback = (
+            not self._active_events
+            or (self._branch_off_ms is not None and time_ms >= self._branch_off_ms)
+            or time_ms > self._max_replay_ms
+        )
+        if in_fallback:
+            # When ticking at 10ms, only advance StickyExplorer on capture boundaries
+            # so hold durations remain identical to 60ms stepping.
+            if time_ms % self.step_period_ms == 0 or not self.needs_10ms_ticks:
+                self._last_fallback_action = self._fallback.act(step_idx, time_ms, rng)
+            return self._last_fallback_action
 
         active = {"up": False, "down": False, "left": False, "right": False}
         for ev in self._active_events:
             if ev.start_ms <= time_ms < ev.end_ms:
                 active[ev.key] = True
 
-        # Small per-step action jitter to widen the state distribution around the racing line
-        if rng.random() < self.step_noise_prob:
-            flip_key = str(rng.choice(["left", "right", "down"]))
-            active[flip_key] = not active[flip_key]
+        # Small action jitter (evaluated only on capture boundaries so 10ms ticking doesn't 6x noise)
+        if self.step_noise_prob > 0.0:
+            if time_ms % self.step_period_ms == 0:
+                if rng.random() < self.step_noise_prob:
+                    flip_key = str(rng.choice(["left", "right", "down"]))
+                    active[flip_key] = not active[flip_key]
+                    self._last_noise_action = TrackmaniaAction(
+                        gas=active["up"],
+                        brake=active["down"],
+                        left=active["left"],
+                        right=active["right"],
+                    )
+                else:
+                    self._last_noise_action = None
+            if self._last_noise_action is not None:
+                return self._last_noise_action
 
         return TrackmaniaAction(
             gas=active["up"],
@@ -211,23 +237,55 @@ class NoisyReplayPolicy(BasePolicy):
 
 
 class CleanReplayPolicy(NoisyReplayPolicy):
-    """Plays back real TMInterface .txt replays cleanly with zero noise or branch-off."""
+    """Plays back real TMInterface .txt replays cleanly with zero noise or branch-off.
+
+    When given multiple replays with `sequential=True` (default), advances to the
+    next distinct replay on every `reset()` so consecutive runs inside a 1000-step
+    episode (and across episodes) never repeat the same replay back-to-back.
+    """
 
     name = "clean_replay"
 
-    def __init__(self, replay_paths: List[Path], fixed_index: Optional[int] = None) -> None:
-        super().__init__(replay_paths=replay_paths, perturb_prob=0.0, step_noise_prob=0.0)
+    def __init__(
+        self,
+        replay_paths: List[Path],
+        fixed_index: Optional[int] = None,
+        step_period_ms: int = 60,
+        sequential: bool = True,
+    ) -> None:
+        valid_paths = [p for p in replay_paths if p.is_file()]
+        super().__init__(
+            replay_paths=valid_paths,
+            perturb_prob=0.0,
+            step_noise_prob=0.0,
+            step_period_ms=step_period_ms,
+        )
+        self.replay_names: List[str] = [p.name for p in valid_paths]
         self.fixed_index = fixed_index
+        self.sequential = sequential
+        self._cursor: int = 0
+        self.current_replay_name: str = ""
 
     def reset(self, rng: np.random.Generator) -> None:
         self._fallback.reset(rng)
+        self._last_fallback_action = TrackmaniaAction(gas=True)
+        self._last_noise_action = None
         if not self.replays:
             self._active_events = []
             self._branch_off_ms = 0
+            self._max_replay_ms = 0
+            self.current_replay_name = ""
             return
-        idx = self.fixed_index % len(self.replays) if self.fixed_index is not None else int(rng.integers(0, len(self.replays)))
+        if self.fixed_index is not None:
+            idx = self.fixed_index % len(self.replays)
+        elif self.sequential:
+            idx = self._cursor % len(self.replays)
+            self._cursor += 1
+        else:
+            idx = int(rng.integers(0, len(self.replays)))
         self._active_events = self.replays[idx]
         self._max_replay_ms = max((e.end_ms for e in self._active_events), default=0)
+        self.current_replay_name = self.replay_names[idx] if idx < len(self.replay_names) else ""
         self._branch_off_ms = None
 
 

@@ -174,7 +174,7 @@ class CollectorConfig:
     tmi_server_name: str = "TMInterface0"
     game_speed: float = 3.0
     window_title: str = "TrackMania"
-    replay_inputs_dir: Path = Path("data/replays_txt")
+    replay_inputs_dir: Path = Path("tools/replays_txt")
     replay_perturb_prob: float = 0.35
     replay_noise_scale: float = 0.08
     policy_mix: Dict[str, float] = None  # type: ignore[assignment]
@@ -215,11 +215,12 @@ def build_policy_scheduler(cfg: CollectorConfig) -> MixedPolicyScheduler:
     available: Dict[str, BasePolicy] = {
         "sticky_explorer": StickyExplorerPolicy(),
         "crash_and_reverse": CrashAndReversePolicy(),
-        "clean_replay": CleanReplayPolicy(replay_paths=replay_files),
+        "clean_replay": CleanReplayPolicy(replay_paths=replay_files, step_period_ms=cfg.step_period_ms),
         "noisy_replay": NoisyReplayPolicy(
             replay_paths=replay_files,
             perturb_prob=cfg.replay_perturb_prob,
             step_noise_prob=cfg.replay_noise_scale,
+            step_period_ms=cfg.step_period_ms,
         ),
     }
     weighted: List[Tuple[BasePolicy, float]] = []
@@ -438,7 +439,7 @@ class TMI2SocketCollector:
                 _recv_exact(self.sock, 8)
                 self._send_cmd(TMI2MessageType.SC_CHECKPOINT_COUNT_CHANGED_SYNC)
             elif msg_type == TMI2MessageType.SC_LAP_COUNT_CHANGED_SYNC:
-                _recv_exact(self.sock, 4)
+                _recv_exact(self.sock, 8)
                 self._send_cmd(TMI2MessageType.SC_LAP_COUNT_CHANGED_SYNC)
 
         raise TimeoutError(f"Connected to TMInterface, but track '{track_gbx}' did not start stepping.")
@@ -524,6 +525,13 @@ class TMI2SocketCollector:
         step_idx = 0
         last_time_ms = -1
         stalled_race_ticks = 0
+        num_finishes = 0
+        self.last_episode_finishes = 0
+        awaiting_reset = True
+        reset_wait_ticks = 0
+        use_10ms = bool(getattr(policy, "needs_10ms_ticks", False))
+        tick_period_ms = 10 if use_10ms else self.cfg.step_period_ms
+        neutral_action = TrackmaniaAction()
 
         while len(frames) < self.cfg.episode_length:
             try:
@@ -537,10 +545,42 @@ class TMI2SocketCollector:
                 time_ms = struct.unpack("i", _recv_exact(self.sock, 4))[0]
                 if not episode_initialized:
                     episode_initialized = True
+                    reset_wait_ticks = 0
+                    self._send_i32(TMI2MessageType.C_SET_ON_STEP_PERIOD, tick_period_ms)
                     self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
                     self._set_physics(current_physics)
-                    self._send_cmd(TMI2MessageType.C_GIVE_UP)
-                elif time_ms >= 0:
+                    self._set_inputs(neutral_action)
+                    if time_ms < 0:
+                        # Already in the 3-2-1 start countdown on the start block; no GiveUp needed.
+                        awaiting_reset = False
+                        last_time_ms = -1
+                        stalled_race_ticks = 0
+                    else:
+                        awaiting_reset = True
+                        self._send_cmd(TMI2MessageType.C_GIVE_UP)
+                elif awaiting_reset and time_ms > 0:
+                    # Wait for C_GIVE_UP to actually reset RaceTime into the countdown (<= 0)
+                    # so stale RaceTime/inputs from the prior run never bleed into t=0.
+                    self._set_inputs(neutral_action)
+                    reset_wait_ticks += 1
+                    if reset_wait_ticks % 3 == 0:
+                        self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
+                        self._send_cmd(TMI2MessageType.C_GIVE_UP)
+                elif time_ms < 0:
+                    if awaiting_reset:
+                        awaiting_reset = False
+                        reset_wait_ticks = 0
+                        last_time_ms = -1
+                        stalled_race_ticks = 0
+                        self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
+                    self._set_inputs(neutral_action)
+                else:
+                    if awaiting_reset:
+                        awaiting_reset = False
+                        reset_wait_ticks = 0
+                        last_time_ms = -1
+                        stalled_race_ticks = 0
+                        self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
                     # When C_PREVENT_SIMULATION_FINISH is active and the car crosses the finish line,
                     # RaceTime stops advancing while TickTime keeps firing. Restart cleanly so replays loop!
                     if time_ms == last_time_ms and time_ms > 0:
@@ -549,23 +589,38 @@ class TMI2SocketCollector:
                         stalled_race_ticks = 0
                     last_time_ms = time_ms
 
-                    if stalled_race_ticks >= 3:
+                    max_replay_ms = int(getattr(policy, "_max_replay_ms", 0))
+                    clean_replay_overtime = (
+                        policy.name == "clean_replay"
+                        and max_replay_ms > 0
+                        and time_ms > max_replay_ms + 2000
+                    )
+
+                    if stalled_race_ticks >= 3 or clean_replay_overtime:
+                        if stalled_race_ticks >= 3:
+                            num_finishes += 1
                         stalled_race_ticks = 0
                         last_time_ms = -1
+                        awaiting_reset = True
+                        reset_wait_ticks = 0
+                        self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
+                        self._set_inputs(neutral_action)
                         self._send_cmd(TMI2MessageType.C_GIVE_UP)
                         policy.reset(self.rng)
                     else:
                         if physics_switch is not None and step_idx == physics_switch[0]:
                             current_physics = physics_switch[1]
                             self._set_physics(current_physics)
-                        if self.cfg.record_telemetry:
-                            pending_state = self._get_simulation_state(time_ms)
-                        pending_action = policy.act(step_idx, time_ms, self.rng).with_physics(current_physics)
-                        self._set_inputs(pending_action)
-                        # Python_Link.as resets next_frame_requested_H = -1 after each Render(),
-                        # so we must request a fresh frame on every step!
-                        self._request_frame()
-                        step_idx += 1
+                        act = policy.act(step_idx, time_ms, self.rng).with_physics(current_physics)
+                        self._set_inputs(act)
+                        if time_ms % self.cfg.step_period_ms == 0:
+                            if self.cfg.record_telemetry:
+                                pending_state = self._get_simulation_state(time_ms)
+                            pending_action = act
+                            # Python_Link.as resets next_frame_requested_H = -1 after each Render(),
+                            # so we must request a fresh frame on every capture step!
+                            self._request_frame()
+                            step_idx += 1
                 self._send_cmd(TMI2MessageType.SC_RUN_STEP_SYNC)
 
             elif msg_type == TMI2MessageType.SC_REQUESTED_FRAME_SYNC:
@@ -580,11 +635,22 @@ class TMI2SocketCollector:
                 self._send_cmd(TMI2MessageType.SC_REQUESTED_FRAME_SYNC)
 
             elif msg_type == TMI2MessageType.SC_CHECKPOINT_COUNT_CHANGED_SYNC:
-                _recv_exact(self.sock, 8)
+                current_cp, target_cp = struct.unpack("ii", _recv_exact(self.sock, 8))
+                if target_cp > 0 and current_cp == target_cp:
+                    # MUST call C_PREVENT_SIMULATION_FINISH inside OnCheckpointCountChanged
+                    # when crossing the finish line, otherwise TMNF enters the post-race menu
+                    # and stops calling OnRunStep.
+                    num_finishes += 1
+                    awaiting_reset = True
+                    reset_wait_ticks = 0
+                    self._send_cmd(TMI2MessageType.C_PREVENT_SIMULATION_FINISH)
+                    self._set_inputs(neutral_action)
+                    self._send_cmd(TMI2MessageType.C_GIVE_UP)
+                    policy.reset(self.rng)
                 self._send_cmd(TMI2MessageType.SC_CHECKPOINT_COUNT_CHANGED_SYNC)
 
             elif msg_type == TMI2MessageType.SC_LAP_COUNT_CHANGED_SYNC:
-                _recv_exact(self.sock, 4)
+                _recv_exact(self.sock, 8)
                 self._send_cmd(TMI2MessageType.SC_LAP_COUNT_CHANGED_SYNC)
 
             elif msg_type == TMI2MessageType.SC_ON_CONNECT_SYNC:
@@ -592,9 +658,13 @@ class TMI2SocketCollector:
 
             elif msg_type == TMI2MessageType.C_RACE_FINISHED:
                 # Track finished before episode_length: restart seamlessly within the 1000-step chunk
+                num_finishes += 1
+                awaiting_reset = True
+                self._set_inputs(neutral_action)
                 self._send_cmd(TMI2MessageType.C_GIVE_UP)
                 policy.reset(self.rng)
 
+        self.last_episode_finishes = num_finishes
         return frames, actions, states
 
 
@@ -611,7 +681,35 @@ def run_collection(
     scheduler = build_policy_scheduler(cfg)
     physics_sampler = PhysicsSampler(cfg.physics_variation)
     replay_files = sorted(cfg.replay_inputs_dir.glob("*.txt")) if cfg.replay_inputs_dir.is_dir() else []
+    if worker_id == 0:
+        if replay_files:
+            print(f"[collector] Loaded {len(replay_files)} replay scripts from '{cfg.replay_inputs_dir}'.", flush=True)
+        else:
+            print(
+                f"[collector] WARNING: No .txt replay scripts found in '{cfg.replay_inputs_dir}'! "
+                "clean_replay/noisy_replay will fall back to random sticky_explorer driving. "
+                "Run: python -m src.fetch_replays --count 0 --out-dir tools/replays_txt",
+                flush=True,
+            )
     rng = np.random.default_rng(seed + worker_id * 10_000)
+    # Shuffle replay list with a shared seed, then shard disjointly across workers
+    # so workers never overlap and consecutive runs/episodes never repeat the same replay.
+    if replay_files:
+        shared_rng = np.random.default_rng(seed)
+        perm = shared_rng.permutation(len(replay_files))
+        shuffled_replays = [replay_files[int(idx)] for idx in perm]
+        worker_replays = shuffled_replays[worker_id :: max(1, num_workers)] or shuffled_replays
+    else:
+        worker_replays = []
+    worker_clean_policy: Optional[CleanReplayPolicy] = (
+        CleanReplayPolicy(
+            replay_paths=worker_replays,
+            step_period_ms=cfg.step_period_ms,
+            sequential=True,
+        )
+        if worker_replays
+        else None
+    )
     worker_dir = cfg.output_dir / f"worker_{worker_id:02d}"
     worker_dir.mkdir(parents=True, exist_ok=True)
 
@@ -633,18 +731,22 @@ def run_collection(
                 saved.append(out_path)
                 continue
 
-            replay_idx = i * max(1, num_workers) + worker_id
             replay_source = ""
-            if replays_first and replay_idx < len(replay_files):
-                replay_path = replay_files[replay_idx]
-                replay_source = replay_path.name
-                policy: BasePolicy = CleanReplayPolicy(replay_paths=[replay_path], fixed_index=0)
+            if (
+                replays_first
+                and worker_clean_policy is not None
+                and worker_clean_policy._cursor < len(worker_replays)
+            ):
+                policy: BasePolicy = worker_clean_policy
                 policy.reset(rng)
+                replay_source = worker_clean_policy.current_replay_name
                 # Exact replays run under nominal native physics so the recorded inputs finish cleanly
                 physics_init = PhysicsProfile(1.0, 1.0)
                 physics_switch = None
             else:
                 policy = scheduler.sample_policy(rng)
+                if isinstance(policy, CleanReplayPolicy):
+                    replay_source = policy.current_replay_name
                 physics_init, physics_switch = physics_sampler.sample_episode_schedule(cfg.episode_length, rng)
 
             # Auto-reconnect & retry on transient socket stalls/timeouts
@@ -670,6 +772,7 @@ def run_collection(
                     collector.connect(wait_timeout_s=connect_timeout_s, auto_load_map=auto_load_map)
                     policy.reset(rng)
 
+            num_finishes = int(getattr(collector, "last_episode_finishes", 0))
             write_episode_hdf5(
                 out_path=out_path,
                 frames_bgr=frames,
@@ -679,6 +782,7 @@ def run_collection(
                     "track_name": cfg.track_name,
                     "policy_name": policy.name,
                     "replay_source": replay_source,
+                    "num_finishes": num_finishes,
                     "step_period_ms": cfg.step_period_ms,
                     "episode_length": cfg.episode_length,
                     "frame_height": cfg.frame_height,
@@ -694,7 +798,7 @@ def run_collection(
             src_tag = f", replay={replay_source}" if replay_source else ""
             print(
                 f"[worker {worker_id}] saved {out_path.name} "
-                f"({len(frames)} steps, policy={policy.name}{src_tag}, "
+                f"({len(frames)} steps, policy={policy.name}{src_tag}, finishes={num_finishes}, "
                 f"g={physics_init.gravity_scale:.2f}, v={physics_init.speed_scale:.2f}, "
                 f"{i + 1}/{cfg.num_episodes}, {elapsed:.1f}s)",
                 flush=True,

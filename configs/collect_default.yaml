@@ -42,6 +42,7 @@ policy_mix:
   crash_and_reverse: 0.15   # Deliberate braking, reversing, slow turns, and wall impacts
 
 # Optional directory of TMInterface .txt input replays for clean_replay & noisy_replay policies
-replay_inputs_dir: "data/replays_txt"
+# Kept under tools/ (next to tools/replays_gbx) so `rm data -r` never wipes your replays
+replay_inputs_dir: "tools/replays_txt"
 replay_perturb_prob: 0.45
 replay_noise_scale: 0.06

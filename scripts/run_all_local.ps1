@@ -82,6 +82,18 @@ try {
         Copy-Item -Path (Join-Path $RepoRoot "tmi_plugins\Python_Link.as") -Destination (Join-Path $PluginsDir "Python_Link.as") -Force
         Write-Host "[1/4] Plugins synced -> $PluginsDir" -ForegroundColor Green
 
+        # Ensure extracted .txt replays exist in tools\replays_txt (auto-extract from tools\replays_gbx if needed)
+        $ReplaysTxtDir = Join-Path $RepoRoot "tools\replays_txt"
+        $ReplaysGbxDir = Join-Path $RepoRoot "tools\replays_gbx"
+        $ExistingTxt = @(Get-ChildItem -Path $ReplaysTxtDir -Filter "*.txt" -ErrorAction SilentlyContinue).Count
+        if ($ExistingTxt -eq 0 -and (Test-Path $ReplaysGbxDir)) {
+            $CachedGbx = @(Get-ChildItem -Path $ReplaysGbxDir -Filter "*.gbx" -ErrorAction SilentlyContinue).Count
+            if ($CachedGbx -gt 0) {
+                Write-Host "[1/4] Extracting $CachedGbx cached .Replay.gbx files -> tools\replays_txt ..." -ForegroundColor Yellow
+                & $PythonExe -m src.fetch_replays --count 0 --cache-dir $ReplaysGbxDir --out-dir $ReplaysTxtDir
+            }
+        }
+
         # Ensure the target track .Challenge.Gbx is in My Challenges so TMInterface `map <name>` always finds it
         $TrackGbx = if ($Track.ToLower().EndsWith(".gbx")) { $Track } else { "$Track.Challenge.Gbx" }
         $MyChallengesDir = Join-Path $DocsDir "TmForever\Tracks\Challenges\My Challenges"
