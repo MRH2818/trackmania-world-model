@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Trackmania World Model</title>
+<style>
+  :root {
+    --bg: #0b0d10;
+    --panel: #14171c;
+    --line: #262b33;
+    --text: #e8eaed;
+    --muted: #8a919c;
+    --accent: #4cc38a;
+    --w: min(96vw, calc((100vh - 240px) * 1.8667));
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px 16px 24px;
+    gap: 14px;
+    min-height: 100vh;
+  }
+
+  header {
+    width: var(--w);
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .title-wrap {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .title-main {
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .title-sub {
+    font-size: 14px;
+    color: var(--muted);
+  }
+
+  .ckpt-badge {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 3px 10px;
+  }
+  .ckpt-badge:empty { display: none; }
+
+  .stage {
+    position: relative;
+    width: var(--w);
+    aspect-ratio: 280 / 150;
+    background: #000;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+    user-select: none;
+  }
+
+  .stage:fullscreen {
+    width: 100vw;
+    height: 100vh;
+    border-radius: 0;
+    border: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .stage img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    image-rendering: auto;
+  }
+
+  .stage img:not([src]) {
+    opacity: 0;
+  }
+
+  .stage.pixel img {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+
+  .hud {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    display: flex;
+    gap: 8px;
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  .chip {
+    background: rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+
+  .chip.accent {
+    color: var(--accent);
+    border-color: rgba(76, 195, 138, 0.35);
+  }
+
+  .overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 24px;
+    text-align: center;
+    background: rgba(8, 10, 12, 0.72);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    transition: opacity 0.18s ease;
+  }
+
+  .overlay[hidden] {
+    display: none;
+  }
+
+  .spinner {
+    width: 28px;
+    height: 28px;
+    border: 3px solid rgba(76, 195, 138, 0.22);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.85s linear infinite;
+  }
+  .spinner[hidden] { display: none; }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+
+  .overlay b {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .overlay small {
+    max-width: 420px;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+
+  .ov-btn {
+    margin-top: 6px;
+    background: var(--accent);
+    color: #06110b;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 18px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ov-btn:hover { filter: brightness(1.06); }
+  .ov-btn[hidden] { display: none; }
+
+  .bar {
+    width: var(--w);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+
+  .keys {
+    display: grid;
+    grid-template-columns: repeat(3, 46px);
+    grid-template-rows: repeat(2, 46px);
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .key {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    cursor: pointer;
+    touch-action: none;
+    user-select: none;
+    transition: background 0.06s ease, border-color 0.06s ease, transform 0.06s ease;
+  }
+
+  .key span {
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.1;
+  }
+
+  .key em {
+    font-style: normal;
+    font-size: 9px;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+
+  .key.k0 { grid-column: 2; grid-row: 1; }
+  .key.k2 { grid-column: 1; grid-row: 2; }
+  .key.k1 { grid-column: 2; grid-row: 2; }
+  .key.k3 { grid-column: 3; grid-row: 2; }
+
+  .key.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #06110b;
+    transform: translateY(1px);
+  }
+
+  .key.on em {
+    color: #06110b;
+    opacity: 0.78;
+  }
+
+  .center-col {
+    flex: 1 1 280px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-width: 240px;
+  }
+
+  .hint {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+
+  .hint kbd,
+  .btn kbd {
+    display: inline-block;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--line);
+    color: var(--text);
+  }
+
+  .phys-strip {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 6px 10px;
+    width: fit-content;
+  }
+
+  .phys-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .phys-item input[type="range"] {
+    width: 84px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .phys-val {
+    min-width: 32px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .phys-reset {
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 7px;
+    cursor: pointer;
+  }
+  .phys-reset:hover {
+    color: var(--text);
+    border-color: #3a424e;
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .btn {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    padding: 10px 13px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+
+  .btn:hover {
+    border-color: #3a424e;
+    background: #1a1e25;
+  }
+
+  .btn:active {
+    transform: translateY(1px);
+  }
+
+  select.btn {
+    appearance: auto;
+    padding-right: 10px;
+  }
+
+  select.btn option {
+    background: var(--panel);
+    color: var(--text);
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div class="title-wrap">
+      <span class="title-main">Trackmania World Model</span>
+      <span class="title-sub">&middot; every frame is imagined from your inputs</span>
+    </div>
+    <span class="ckpt-badge" id="ckpt-badge"></span>
+  </header>
+
+  <main class="stage" id="stage">
+    <img id="screen" alt="Trackmania World Model" />
+    <div class="hud">
+      <span class="chip accent" id="hud-phys" hidden></span>
+      <span class="chip" id="hud-frame">frame 0</span>
+      <span class="chip" id="hud-fps">&ndash; fps</span>
+    </div>
+    <div class="overlay" id="overlay">
+      <div class="spinner" id="ov-spinner"></div>
+      <b id="ov-title">Starting the model&hellip;</b>
+      <small id="ov-text">If nobody has played recently, the GPU needs 2&ndash;3 minutes to load. Hang tight.</small>
+      <button class="ov-btn" id="ov-btn" type="button" hidden></button>
+    </div>
+  </main>
+
+  <section class="bar">
+    <div class="keys" aria-label="Driving controls">
+      <div class="key k0" data-k="0"><span>W</span><em>GAS</em></div>
+      <div class="key k2" data-k="2"><span>A</span><em>LEFT</em></div>
+      <div class="key k1" data-k="1"><span>S</span><em>BRAKE</em></div>
+      <div class="key k3" data-k="3"><span>D</span><em>RIGHT</em></div>
+    </div>
+
+    <div class="center-col">
+      <div class="hint">
+        Drive with <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> or arrow keys.
+        Each run starts from 4 real frames of a held-out A01-Race episode; the model drifts after a few seconds, so restart often.
+      </div>
+      <div class="phys-strip">
+        <label class="phys-item" for="grav">
+          <span>Gravity</span>
+          <input id="grav" type="range" min="0.4" max="2.0" step="0.1" value="1.0" />
+          <span class="phys-val" id="grav-val">1.0&times;</span>
+        </label>
+        <label class="phys-item" for="spd">
+          <span>Speed</span>
+          <input id="spd" type="range" min="0.6" max="1.5" step="0.1" value="1.0" />
+          <span class="phys-val" id="spd-val">1.0&times;</span>
+        </label>
+        <button class="phys-reset" id="phys-reset" type="button" title="Reset gravity and speed to 1.0x">1.0&times;</button>
+      </div>
+    </div>
+
+    <div class="actions">
+      <select class="btn" id="model-select" title="Switch world model">
+        <option value="diamond">DIAMOND (Diffusion)</option>
+        <option value="gru" disabled>GRU (Not trained)</option>
+      </select>
+      <button class="btn" id="reset" type="button">Restart <kbd>R</kbd></button>
+      <button class="btn" id="pause" type="button">Pause <kbd>P</kbd></button>
+      <button class="btn" id="look" type="button">Pixels <kbd>V</kbd></button>
+      <button class="btn" id="full" type="button">Fullscreen <kbd>F</kbd></button>
+    </div>
+  </section>
+
+<script>
+(() => {
+  const stage = document.getElementById("stage");
+  const screen = document.getElementById("screen");
+  const ckptBadge = document.getElementById("ckpt-badge");
+  const hudFrame = document.getElementById("hud-frame");
+  const hudFps = document.getElementById("hud-fps");
+  const hudPhys = document.getElementById("hud-phys");
+
+  const overlay = document.getElementById("overlay");
+  const ovSpinner = document.getElementById("ov-spinner");
+  const ovTitle = document.getElementById("ov-title");
+  const ovText = document.getElementById("ov-text");
+  const ovBtn = document.getElementById("ov-btn");
+
+  const btnReset = document.getElementById("reset");
+  const modelSelect = document.getElementById("model-select");
+  const btnPause = document.getElementById("pause");
+  const btnLook = document.getElementById("look");
+  const btnFull = document.getElementById("full");
+
+  const gravSlider = document.getElementById("grav");
+  const spdSlider = document.getElementById("spd");
+  const gravVal = document.getElementById("grav-val");
+  const spdVal = document.getElementById("spd-val");
+  const physReset = document.getElementById("phys-reset");
+
+  const keyTiles = Array.from(document.querySelectorAll(".key[data-k]"));
+  const held = [0, 0, 0, 0]; // [gas, brake, left, right]
+  let gravity = 1.0;
+  let speed = 1.0;
+  let paused = false;
+  let ws = null;
+  let lastBlobUrl = null;
+  let ovAction = null;
+  let fatalError = false;
+  const metaState = {
+    checkpoint: "",
+    epoch: 0,
+    gruAvailable: false,
+    gruEpoch: 0,
+    model: "diamond",
+  };
+
+  const KEY_MAP = {
+    KeyW: 0,
+    ArrowUp: 0,
+    KeyS: 1,
+    ArrowDown: 1,
+    KeyA: 2,
+    ArrowLeft: 2,
+    KeyD: 3,
+    ArrowRight: 3,
+  };
+
+  function showOverlay({ spinner = false, title = "", text = "", btnLabel = "", onBtn = null }) {
+    ovSpinner.hidden = !spinner;
+    ovTitle.textContent = title;
+    ovText.textContent = text;
+    if (btnLabel) {
+      ovBtn.textContent = btnLabel;
+      ovBtn.hidden = false;
+      ovAction = onBtn;
+    } else {
+      ovBtn.hidden = true;
+      ovAction = null;
+    }
+    overlay.hidden = false;
+  }
+
+  function hideOverlay() {
+    overlay.hidden = true;
+    ovAction = null;
+  }
+
+  ovBtn.addEventListener("click", () => {
+    if (typeof ovAction === "function") ovAction();
+    ovBtn.blur();
+  });
+
+  function sendJson(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function syncTiles() {
+    for (const tile of keyTiles) {
+      const idx = Number(tile.dataset.k);
+      tile.classList.toggle("on", Boolean(held[idx]));
+    }
+  }
+
+  function sendInput() {
+    sendJson({
+      type: "input",
+      gas: held[0],
+      brake: held[1],
+      left: held[2],
+      right: held[3],
+      gravity: Number(gravity.toFixed(2)),
+      speed: Number(speed.toFixed(2)),
+    });
+  }
+
+  function updatePhysicsUi() {
+    gravVal.innerHTML = `${gravity.toFixed(1)}&times;`;
+    spdVal.innerHTML = `${speed.toFixed(1)}&times;`;
+    const isNominal = Math.abs(gravity - 1.0) < 0.01 && Math.abs(speed - 1.0) < 0.01;
+    if (isNominal) {
+      hudPhys.hidden = true;
+    } else {
+      hudPhys.textContent = `${gravity.toFixed(1)}\u00d7 grav \u00b7 ${speed.toFixed(1)}\u00d7 spd`;
+      hudPhys.hidden = false;
+    }
+  }
+
+  function releaseAllKeys() {
+    let changed = false;
+    for (let i = 0; i < 4; i++) {
+      if (held[i] !== 0) {
+        held[i] = 0;
+        changed = true;
+      }
+    }
+    if (changed) {
+      syncTiles();
+      sendInput();
+    }
+  }
+
+  function setPaused(nextPaused, notifyServer = true) {
+    paused = Boolean(nextPaused);
+    btnPause.innerHTML = paused ? "Resume <kbd>P</kbd>" : "Pause <kbd>P</kbd>";
+    if (paused) {
+      showOverlay({
+        spinner: false,
+        title: "Paused",
+        text: "Press P to keep driving.",
+        btnLabel: "Resume",
+        onBtn: () => setPaused(false, true),
+      });
+    } else {
+      hideOverlay();
+    }
+    if (notifyServer) {
+      sendJson({ type: "pause", paused });
+    }
+  }
+
+  function doReset() {
+    if (paused) {
+      setPaused(false, true);
+    }
+    hudFrame.textContent = "frame 0";
+    sendJson({ type: "reset" });
+  }
+
+  function toggleLook() {
+    const isPixel = stage.classList.toggle("pixel");
+    btnLook.innerHTML = isPixel ? "Smooth <kbd>V</kbd>" : "Pixels <kbd>V</kbd>";
+  }
+
+  function toggleFullscreen() {
+    if (!document.fullscreenElement) {
+      stage.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
+  function updateCkptBadge() {
+    if (metaState.model === "gru") {
+      ckptBadge.textContent = metaState.gruEpoch ? `GRU \u00b7 ep ${metaState.gruEpoch}` : "GRU";
+    } else if (metaState.epoch) {
+      ckptBadge.textContent = `DIAMOND \u00b7 ep ${metaState.epoch}`;
+    } else if (metaState.checkpoint) {
+      ckptBadge.textContent = `DIAMOND \u00b7 ${metaState.checkpoint}`;
+    } else {
+      ckptBadge.textContent = "DIAMOND";
+    }
+  }
+
+  function switchModel(selected) {
+    const target = selected === "gru" && metaState.gruAvailable ? "gru" : "diamond";
+    metaState.model = target;
+    modelSelect.value = target;
+    updateCkptBadge();
+    if (paused) {
+      setPaused(false, false);
+    }
+    hudFrame.textContent = "frame 0";
+    sendJson({ type: "set_model", model: target });
+  }
+
+  btnReset.addEventListener("click", () => { doReset(); btnReset.blur(); });
+  modelSelect.addEventListener("change", () => {
+    switchModel(modelSelect.value);
+    modelSelect.blur();
+  });
+  btnPause.addEventListener("click", () => { setPaused(!paused, true); btnPause.blur(); });
+  btnLook.addEventListener("click", () => { toggleLook(); btnLook.blur(); });
+  btnFull.addEventListener("click", () => { toggleFullscreen(); btnFull.blur(); });
+
+  for (const tile of keyTiles) {
+    const idx = Number(tile.dataset.k);
+    const setTile = (val) => {
+      if (held[idx] !== val) {
+        held[idx] = val;
+        syncTiles();
+        sendInput();
+      }
+    };
+    tile.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      tile.setPointerCapture?.(e.pointerId);
+      setTile(1);
+    });
+    tile.addEventListener("pointerup", () => setTile(0));
+    tile.addEventListener("pointercancel", () => setTile(0));
+    tile.addEventListener("lostpointercapture", () => setTile(0));
+  }
+
+  gravSlider.addEventListener("input", () => {
+    gravity = parseFloat(gravSlider.value);
+    updatePhysicsUi();
+    sendInput();
+    gravSlider.blur();
+  });
+  gravSlider.addEventListener("change", () => gravSlider.blur());
+
+  spdSlider.addEventListener("input", () => {
+    speed = parseFloat(spdSlider.value);
+    updatePhysicsUi();
+    sendInput();
+    spdSlider.blur();
+  });
+  spdSlider.addEventListener("change", () => spdSlider.blur());
+
+  physReset.addEventListener("click", () => {
+    gravity = 1.0;
+    speed = 1.0;
+    gravSlider.value = "1.0";
+    spdSlider.value = "1.0";
+    updatePhysicsUi();
+    sendInput();
+    physReset.blur();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.code in KEY_MAP) {
+      e.preventDefault();
+      const idx = KEY_MAP[e.code];
+      if (!held[idx]) {
+        held[idx] = 1;
+        syncTiles();
+        sendInput();
+      }
+      return;
+    }
+    if (e.repeat) return;
+    if (e.code === "KeyR") {
+      e.preventDefault();
+      doReset();
+    } else if (e.code === "KeyP") {
+      e.preventDefault();
+      setPaused(!paused, true);
+    } else if (e.code === "KeyV") {
+      e.preventDefault();
+      toggleLook();
+    } else if (e.code === "KeyF") {
+      e.preventDefault();
+      toggleFullscreen();
+    } else if (e.code === "KeyM" && metaState.gruAvailable) {
+      e.preventDefault();
+      switchModel(metaState.model === "gru" ? "diamond" : "gru");
+    }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    if (e.code in KEY_MAP) {
+      e.preventDefault();
+      const idx = KEY_MAP[e.code];
+      if (held[idx]) {
+        held[idx] = 0;
+        syncTiles();
+        sendInput();
+      }
+    }
+  });
+
+  window.addEventListener("blur", releaseAllKeys);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) releaseAllKeys();
+  });
+
+  function renderFrameBlob(jpegBuffer) {
+    const blob = new Blob([jpegBuffer], { type: "image/jpeg" });
+    const url = URL.createObjectURL(blob);
+    const prev = lastBlobUrl;
+    lastBlobUrl = url;
+    screen.onload = () => {
+      if (prev) URL.revokeObjectURL(prev);
+    };
+    screen.src = url;
+  }
+
+  function connect() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    fatalError = false;
+    paused = false;
+    btnPause.innerHTML = "Pause <kbd>P</kbd>";
+    showOverlay({
+      spinner: true,
+      title: "Starting the model\u2026",
+      text: "If nobody has played recently, the GPU needs 2\u20133 minutes to load. Hang tight.",
+    });
+
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    ws = new WebSocket(`${proto}${location.host}/ws`);
+    ws.binaryType = "arraybuffer";
+
+    ws.addEventListener("open", () => {
+      sendInput();
+    });
+
+    ws.addEventListener("message", (event) => {
+      if (typeof event.data === "string") {
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (msg.type === "meta") {
+          if (msg.checkpoint !== undefined) metaState.checkpoint = msg.checkpoint || "";
+          if (msg.epoch !== undefined) metaState.epoch = Number(msg.epoch) || 0;
+          if (msg.gru_available !== undefined) metaState.gruAvailable = Boolean(msg.gru_available);
+          if (msg.gru_epoch !== undefined) metaState.gruEpoch = Number(msg.gru_epoch) || 0;
+          if (msg.model) metaState.model = msg.model;
+
+          const gruOpt = modelSelect.querySelector('option[value="gru"]');
+          if (gruOpt) {
+            if (metaState.gruAvailable) {
+              gruOpt.disabled = false;
+              gruOpt.textContent = metaState.gruEpoch ? `GRU (ep ${metaState.gruEpoch})` : "GRU (Recurrent)";
+            } else {
+              gruOpt.disabled = true;
+              gruOpt.textContent = "GRU (Not trained)";
+            }
+          }
+          modelSelect.value = metaState.model;
+          updateCkptBadge();
+        } else if (msg.type === "status") {
+          if (msg.state === "loading") {
+            showOverlay({
+              spinner: true,
+              title: "Starting the model\u2026",
+              text: msg.message || "Loading DIAMOND weights on GPU\u2026",
+            });
+          } else if (msg.state === "ready") {
+            paused = false;
+            btnPause.innerHTML = "Pause <kbd>P</kbd>";
+            hideOverlay();
+          } else if (msg.state === "paused") {
+            setPaused(true, false);
+          } else if (msg.state === "error") {
+            fatalError = true;
+            showOverlay({
+              spinner: false,
+              title: "Model failed to start",
+              text: msg.message || "Unexpected server error.",
+              btnLabel: "Reconnect",
+              onBtn: () => connect(),
+            });
+          }
+        }
+        return;
+      }
+
+      const buf = event.data;
+      if (!(buf instanceof ArrayBuffer) || buf.byteLength <= 8) return;
+      const view = new DataView(buf);
+      const frameIdx = view.getUint32(0, false);
+      const fpsX10 = view.getUint32(4, false);
+      hudFrame.textContent = `frame ${frameIdx}`;
+      hudFps.textContent = fpsX10 > 0 ? `${(fpsX10 / 10).toFixed(1)} fps` : "\u2013 fps";
+      renderFrameBlob(buf.slice(8));
+    });
+
+    ws.addEventListener("close", () => {
+      releaseAllKeys();
+      if (!fatalError) {
+        showOverlay({
+          spinner: false,
+          title: "Disconnected",
+          text: "Connection to the GPU worker closed.",
+          btnLabel: "Reconnect",
+          onBtn: () => connect(),
+        });
+      }
+    });
+
+    ws.addEventListener("error", () => {
+      // close handler displays reconnect prompt
+    });
+  }
+
+  updatePhysicsUi();
+  connect();
+})();
+</script>
+</body>
+</html>

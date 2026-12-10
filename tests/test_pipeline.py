@@ -155,6 +155,100 @@ def test_parse_sim_state_bytes() -> None:
     assert abs(st2.speed - 5.0) < 1e-4 and st2.wheel_ground_contacts == 2.0
 
 
+def test_modal_gpu_presets_and_non_destructive_build() -> None:
+    """Verify Modal GPU presets are valid and build_diamond_dataset never modifies raw HDF5s."""
+    import ast
+
+    modal_src = Path(__file__).resolve().parents[1] / "modal_app" / "train_diamond.py"
+    tree = ast.parse(modal_src.read_text(encoding="utf-8"))
+    gpu_presets = None
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "GPU_PRESETS":
+            gpu_presets = ast.literal_eval(node.value)
+            break
+    assert isinstance(gpu_presets, dict), "GPU_PRESETS dict not found in modal_app/train_diamond.py"
+    assert "H100:2" in gpu_presets
+    assert "L40S:4" in gpu_presets
+    assert "L4" in gpu_presets
+    for name, cfg in gpu_presets.items():
+        assert cfg["gpu"] == name
+        assert cfg["batch_size_denoiser"] > 0
+        assert cfg["batch_size_upsampler"] > 0
+        assert cfg["grad_acc_steps"] > 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        raw_dir = root / "raw_hdf5"
+        diamond_dir = root / "diamond_out"
+        cfg = CollectorConfig(
+            track_name="A01-Race",
+            output_dir=raw_dir,
+            frame_height=150,
+            frame_width=280,
+            step_period_ms=60,
+            episode_length=10,
+            num_episodes=2,
+            tmi_backend="mock",
+        )
+        saved = run_collection(cfg, worker_id=0, start_episode=0, seed=7)
+        before_sizes = {p.name: p.stat().st_size for p in saved}
+
+        try:
+            summary = build_diamond_dataset(
+                input_dir=raw_dir,
+                out_dir=diamond_dir,
+                test_fraction=0.5,
+                seed=7,
+                link_mode="symlink",
+            )
+        except OSError:
+            # Windows without Developer Mode may disallow symlinks; hardlink still keeps raw untouched
+            summary = build_diamond_dataset(
+                input_dir=raw_dir,
+                out_dir=diamond_dir,
+                test_fraction=0.5,
+                seed=7,
+                link_mode="hardlink",
+            )
+
+        assert summary["total_episodes"] == 2
+        after_sizes = {p.name: p.stat().st_size for p in saved}
+        assert before_sizes == after_sizes
+
+
+def test_local_metric_logger_jsonl_and_images() -> None:
+    """Verify TensorBoard/JSONL logger writes scalars and sample PNGs cleanly without W&B."""
+    import json
+    from types import SimpleNamespace
+    from src.diamond_patch.local_logger import LocalMetricLogger
+
+    with tempfile.TemporaryDirectory() as tmp:
+        log_dir = Path(tmp) / "run_0"
+        logger = LocalMetricLogger(log_dir=log_dir, stdout_interval_sec=0.0)
+        fake_img = SimpleNamespace(image=np.zeros((30, 56, 3), dtype=np.uint8))
+        logger.log(
+            {
+                "denoiser/loss": torch.tensor(0.1234),
+                "upsampler/loss": 0.0567,
+                "samples/recon": fake_img,
+            },
+            step=42,
+        )
+        logger.close()
+
+        jsonl = log_dir / "metrics.jsonl"
+        assert jsonl.is_file()
+        rec = json.loads(jsonl.read_text(encoding="utf-8").strip())
+        assert rec["step"] == 42
+        assert abs(rec["metrics"]["denoiser/loss"] - 0.1234) < 1e-4
+        assert abs(rec["metrics"]["upsampler/loss"] - 0.0567) < 1e-4
+
+        pngs = list((log_dir / "samples").glob("*.png"))
+        assert len(pngs) == 1
+
+
 if __name__ == "__main__":
     test_parse_sim_state_bytes()
     test_end_to_end_mock_pipeline()
+    test_modal_gpu_presets_and_non_destructive_build()
+    test_local_metric_logger_jsonl_and_images()

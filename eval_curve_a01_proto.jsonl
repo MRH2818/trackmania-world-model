@@ -1,0 +1,9 @@
+{"step": 5, "metrics": {"denoiser/val_loss": 0.15613856352865696, "upsampler/val_loss": 0.05931296804919839}}
+{"step": 10, "metrics": {"denoiser/val_loss": 0.11199679155834019, "upsampler/val_loss": 0.04876540508121252}}
+{"step": 15, "metrics": {"denoiser/val_loss": 0.09692781185731292, "upsampler/val_loss": 0.04142216701681415}}
+{"step": 20, "metrics": {"denoiser/val_loss": 0.09015220147557557, "upsampler/val_loss": 0.03643291365976135}}
+{"step": 25, "metrics": {"denoiser/val_loss": 0.08788456616457552, "upsampler/val_loss": 0.036130239721387625}}
+{"step": 30, "metrics": {"denoiser/val_loss": 0.08490188547875732, "upsampler/val_loss": 0.03457148171340426}}
+{"step": 35, "metrics": {"denoiser/val_loss": 0.08213766035623848, "upsampler/val_loss": 0.0346724675813069}}
+{"step": 40, "metrics": {"denoiser/val_loss": 0.07955165777821094, "upsampler/val_loss": 0.03268199057007829}}
+{"step": 43, "metrics": {"denoiser/val_loss": 0.0747703944798559, "upsampler/val_loss": 0.031029111589305103}}

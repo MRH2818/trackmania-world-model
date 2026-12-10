@@ -1,28 +1,43 @@
-<#
+﻿<#
 .SYNOPSIS
-    One-command pipeline: upload Trackmania dataset to Modal -> verify -> launch 4x H100 training.
+    One-command pipeline: safely upload raw Trackmania HDF5s -> remote zero-copy build -> verify -> launch DIAMOND training on Modal with TensorBoard + JSONL logging.
 
 .EXAMPLE
-    .\scripts\train_on_modal.ps1 -RunName a01_proto -Preset proto -Epochs 300
-    .\scripts\train_on_modal.ps1 -RawDir data\raw_hdf5 -RemoteBuild
+    .\scripts\train_on_modal.ps1 -FromOneDrive -RunName a01_proto -Gpu H100:2 -Epochs 300
+    .\scripts\train_on_modal.ps1 -Gpu L40S:4 -RunName a01_proto_l40s -Epochs 300
+    .\scripts\train_on_modal.ps1 -SkipUpload -SkipBuild
 #>
 param(
-    [string]$RunName = "trackmania_proto",
+    [string]$RunName = "a01_proto",
     [string]$DatasetName = "diamond_trackmania",
-    [string]$DatasetDir = "data\diamond_trackmania",
     [string]$RawDir = "data\raw_hdf5",
+    [switch]$FromOneDrive,
+    [string]$OneDrivePath = "onedrive:trackmania_world_model/data/raw_hdf5",
+    [ValidateSet("H100:2", "L40S:4", "A100-40GB:4", "H100:4", "L40S", "L4")]
+    [string]$Gpu = "H100:2",
     [ValidateSet("proto", "full")]
     [string]$Preset = "proto",
     [int]$Epochs = 300,
     [string]$VolumeName = "trackmania-diamond-vol",
-    [switch]$RemoteBuild,
     [switch]$SkipUpload,
-    [string]$WandbProject = ""
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== Trackmania DIAMOND -> Modal 4x H100 Launcher ===" -ForegroundColor Cyan
+function Invoke-Modal {
+    param([Parameter(Mandatory)][string[]]$ModalArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & modal @ModalArgs
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+    if ($code -ne 0) {
+        throw "modal $($ModalArgs -join ' ') failed with exit code $code"
+    }
+}
+
+Write-Host "=== Trackmania DIAMOND -> Modal ($Gpu) Launcher (TensorBoard + JSONL Logging) ===" -ForegroundColor Cyan
 
 # 1. Ensure modal CLI is installed
 if (-not (Get-Command modal -ErrorAction SilentlyContinue)) {
@@ -31,60 +46,76 @@ if (-not (Get-Command modal -ErrorAction SilentlyContinue)) {
 }
 
 # 2. Ensure Modal is authenticated
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $tokenCheck = modal token info 2>&1
-if ($LASTEXITCODE -ne 0) {
+$tokenExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($tokenExit -ne 0) {
     Write-Host "[2/5] Modal not authenticated yet. Opening browser login..." -ForegroundColor Yellow
     modal setup
 } else {
     Write-Host "[2/5] Modal authenticated." -ForegroundColor Green
 }
 
-# 3. Create persistent volume (idempotent)
+# 3. Create persistent volume (idempotent — ignore 'already exists' cleanly in PS 5.1)
 Write-Host "[3/5] Ensuring Modal volume '$VolumeName' exists..." -ForegroundColor Cyan
-modal volume create $VolumeName 2>$null | Out-Null
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$volOut = modal volume create $VolumeName 2>&1
+$volExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($volExit -eq 0) {
+    Write-Host "[3/5] Created volume '$VolumeName'." -ForegroundColor Green
+} elseif ($volOut -match "already exists") {
+    Write-Host "[3/5] Volume '$VolumeName' already exists." -ForegroundColor Green
+} else {
+    throw "Failed to create Modal volume '$VolumeName': $volOut"
+}
 
-# 4. Upload dataset (and optionally build low_res remotely on Modal CPU)
+# 4. Sync/upload raw HDF5s (keeps local & OneDrive files strictly read-only) and build remotely with symlinks
 if (-not $SkipUpload) {
-    if ($RemoteBuild) {
-        if (-not (Test-Path $RawDir)) {
-            throw "Raw HDF5 directory '$RawDir' not found. Collect data first with .\scripts\collect_parallel.ps1"
-        }
-        Write-Host "[4/5] Uploading raw HDF5s ($RawDir) -> /$VolumeName/data/raw_hdf5 ..." -ForegroundColor Cyan
-        modal volume put $VolumeName $RawDir /data/raw_hdf5 --force
-        Write-Host "[4/5] Building DIAMOND low_res dataset remotely on Modal CPU..." -ForegroundColor Cyan
-        modal run modal_app/train_diamond.py --mode build-dataset --raw-dir raw_hdf5 --dataset-name $DatasetName
+    if ($FromOneDrive) {
+        Write-Host "[4/5] Cloud-to-cloud sync: $OneDrivePath -> /$VolumeName/data/raw_hdf5 (0 GB local disk)..." -ForegroundColor Cyan
+        Invoke-Modal @("run", "modal_app/train_diamond.py", "--mode", "sync-onedrive", "--onedrive-path", $OneDrivePath, "--raw-dir", "raw_hdf5")
     } else {
-        if (-not (Test-Path "$DatasetDir\low_res\train\info.pt")) {
-            if (Test-Path $RawDir) {
-                Write-Host "[4/5] '$DatasetDir' not formatted yet; formatting from '$RawDir'..." -ForegroundColor Yellow
-                python -m src.build_diamond_dataset --input-dir $RawDir --out-dir $DatasetDir --link-mode hardlink
-            } else {
-                throw "Neither '$DatasetDir' nor '$RawDir' found. Run .\scripts\collect_parallel.ps1 first (or pass -SkipUpload if already on Modal)."
-            }
+        if (-not (Test-Path $RawDir)) {
+            throw "Raw HDF5 directory '$RawDir' not found."
         }
-        Write-Host "[4/5] Uploading formatted dataset ($DatasetDir) -> /data/$DatasetName ..." -ForegroundColor Cyan
-        modal volume put $VolumeName $DatasetDir "/data/$DatasetName" --force
+        $rawCount = (Get-ChildItem -Path $RawDir -Recurse -Filter "*.hdf5").Count
+        Write-Host "[4/5] Uploading $rawCount raw HDF5 episodes ($RawDir) -> /$VolumeName/data/raw_hdf5 (local files untouched)..." -ForegroundColor Cyan
+        Invoke-Modal @("volume", "put", $VolumeName, $RawDir, "/data/raw_hdf5", "--force")
     }
 } else {
     Write-Host "[4/5] Skipping upload (-SkipUpload set)." -ForegroundColor DarkGray
 }
 
-# 5. Launch 4x H100 training detached
-Write-Host "[5/5] Launching 4x H100 training (--detach) for run '$RunName' ($Preset, $Epochs epochs)..." -ForegroundColor Green
+if (-not $SkipBuild) {
+    Write-Host "[4/5] Building DIAMOND dataset remotely on Modal CPU (zero-copy symlinks)..." -ForegroundColor Cyan
+    Invoke-Modal @("run", "modal_app/train_diamond.py", "--mode", "build-dataset", "--raw-dir", "raw_hdf5", "--dataset-name", $DatasetName)
+    Write-Host "[4/5] Verifying formatted dataset on Modal volume before GPU launch..." -ForegroundColor Cyan
+    Invoke-Modal @("run", "modal_app/train_diamond.py", "--mode", "verify", "--dataset-name", $DatasetName)
+} else {
+    Write-Host "[4/5] Skipping remote build/verify (-SkipBuild set)." -ForegroundColor DarkGray
+}
+
+# 5. Launch training detached
+Write-Host "[5/5] Launching DIAMOND training (--detach) on $Gpu for run '$RunName' ($Preset, $Epochs epochs)..." -ForegroundColor Green
 $argsList = @(
     "run", "--detach", "modal_app/train_diamond.py",
+    "--mode", "train",
+    "--gpu", $Gpu,
     "--run-name", $RunName,
     "--dataset-name", $DatasetName,
     "--preset", $Preset,
     "--epochs", "$Epochs"
 )
-if ($WandbProject -ne "") {
-    $argsList += @("--wandb-project", $WandbProject)
-}
 
-& modal @argsList
+Invoke-Modal $argsList
 
 Write-Host ""
-Write-Host "Training launched on Modal 4x H100! You can safely close this terminal." -ForegroundColor Green
-Write-Host "Check progress:      modal run modal_app/train_diamond.py --mode status --run-name $RunName"
+Write-Host "Training launched on Modal ($Gpu)! You can safely close this terminal." -ForegroundColor Green
+Write-Host "Check CLI metrics:   modal run modal_app/train_diamond.py --mode status --run-name $RunName"
+Write-Host "Live TensorBoard UI: modal serve modal_app/train_diamond.py"
+Write-Host "Download metrics:    modal volume get $VolumeName /runs/$RunName/metrics.jsonl .\metrics.jsonl"
 Write-Host "Download checkpoint: modal volume get $VolumeName /runs/$RunName/checkpoints/agent.pt .\agent.pt"

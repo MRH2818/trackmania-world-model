@@ -155,6 +155,38 @@ def load_and_downsample_hdf5(
     return torch.from_numpy(low_frames), torch.from_numpy(np.asarray(actions, dtype=np.float32))
 
 
+def _filter_hdf5_files(
+    src_files: List[Path],
+    min_finishes: int = 0,
+    policies: Optional[List[str]] = None,
+) -> List[Path]:
+    """Optionally filter HDF5 episodes by `num_finishes` and/or `policy_name` attrs."""
+    allowed_policies = {p.strip() for p in (policies or []) if p.strip()}
+    if min_finishes <= 0 and not allowed_policies:
+        return src_files
+
+    kept: List[Path] = []
+    for path in src_files:
+        with h5py.File(path, "r") as f:
+            finishes = int(f.attrs.get("num_finishes", 0))
+            policy = str(f.attrs.get("policy_name", ""))
+        if min_finishes > 0 and finishes < min_finishes:
+            continue
+        if allowed_policies and policy not in allowed_policies:
+            continue
+        kept.append(path)
+
+    print(
+        f"Filtered HDF5 episodes: kept {len(kept)} / {len(src_files)} "
+        f"(min_finishes={min_finishes}, policies={sorted(allowed_policies) or 'all'})"
+    )
+    if not kept:
+        raise FileNotFoundError(
+            f"No .hdf5 episodes matched filter (min_finishes={min_finishes}, policies={sorted(allowed_policies)})"
+        )
+    return kept
+
+
 def build_diamond_dataset(
     input_dir: Path,
     out_dir: Path,
@@ -164,11 +196,14 @@ def build_diamond_dataset(
     link_mode: str = "hardlink",
     low_res_h: int = LOW_RES_H,
     low_res_w: int = LOW_RES_W,
+    min_finishes: int = 0,
+    policies: Optional[List[str]] = None,
 ) -> Dict[str, int]:
     """Convert all collected *.hdf5 episodes under `input_dir` into DIAMOND format."""
     src_files = sorted(input_dir.rglob("*.hdf5"))
     if not src_files:
         raise FileNotFoundError(f"No .hdf5 episodes found under {input_dir}")
+    src_files = _filter_hdf5_files(src_files, min_finishes=min_finishes, policies=policies)
 
     full_res_dir = out_dir / "full_res"
     low_res_dir = out_dir / "low_res"
@@ -215,11 +250,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42, help="Split RNG seed")
     p.add_argument("--batch-size", type=int, default=200, help="Episodes per full_res/batch_XXX directory")
     p.add_argument("--link-mode", choices=["hardlink", "symlink", "copy"], default="hardlink")
+    p.add_argument("--min-finishes", type=int, default=0, help="Keep only episodes with num_finishes >= N")
+    p.add_argument("--policies", type=str, default="", help="Comma-separated policy_name whitelist (optional)")
     return p.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> None:
     args = parse_args(argv)
+    policies_list = [p.strip() for p in args.policies.split(",") if p.strip()] if args.policies else None
     build_diamond_dataset(
         input_dir=args.input_dir,
         out_dir=args.out_dir,
@@ -227,6 +265,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         seed=args.seed,
         batch_size=args.batch_size,
         link_mode=args.link_mode,
+        min_finishes=args.min_finishes,
+        policies=policies_list,
     )
 
 
